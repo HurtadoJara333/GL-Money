@@ -51,24 +51,19 @@ const IC = {
   star: '<path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 17l-5.2 2.7 1-5.9L3.5 9.7l5.9-.8z"/>',
   shield: '<path d="M12 3 5 6v5.5c0 4.5 3 8 7 9.5 4-1.5 7-5 7-9.5V6z"/><path d="m9 12 2.2 2.2L15.5 10"/>',
   dl: '<path d="M12 4v11M8 11l4 4 4-4"/><path d="M5 19.5h14"/>',
-  box: '<path d="M12 3 3.5 7.3v9.4L12 21l8.5-4.3V7.3z"/><path d="M3.5 7.3 12 11.6l8.5-4.3M12 11.6V21"/>',
-  shirt: '<path d="M8 3.5 5 5l-2 3 2.5 2L7 8.8V20h10V8.8l1.5 1.2L21 8l-2-3-3-1.5a3 3 0 0 1-6 0z"/>',
-  cart: '<circle cx="9" cy="19" r="1.4"/><circle cx="18" cy="19" r="1.4"/><path d="M3 4h2.5l2.2 11h11l2.3-8H6.2"/>',
-  lock: '<rect x="5" y="10.5" width="14" height="10" rx="3"/><path d="M8.5 10.5V7a3.5 3.5 0 0 1 7 0v3.5"/><circle cx="12" cy="15.5" r="1.2"/>',
-  coin: '<circle cx="12" cy="12" r="8.5"/><path d="M14.8 9.2a3.5 3.5 0 0 0-5.6 1.1c-.7 1.6.4 3.2 2.8 3.7s3.5 2.1 2.8 3.7a3.5 3.5 0 0 1-5.6 1.1M12 6.5v11"/>',
   chart: '<path d="M4 20h16"/><path d="M7 20v-6M12 20V6M17 20v-9"/><path d="m5 8 5-4 4 3 5-5"/>'
 };
 const ico = n => `<span class="ico"><svg viewBox="0 0 24 24">${IC[n]}</svg></span>`;
 
 /* ============ base de datos (IndexedDB) ============ */
-const STORES = ['clients', 'loans', 'payments', 'notes', 'places', 'products', 'sales', 'expenses', 'meta'];
-const SYNC_STORES = ['clients', 'loans', 'payments', 'notes', 'places', 'products', 'sales', 'expenses'];
+const STORES = ['clients', 'loans', 'payments', 'notes', 'places', 'meta'];
+const SYNC_STORES = ['clients', 'loans', 'payments', 'notes', 'places'];
 let db = null;
 const S = {
-  clients: [], loans: [], payments: [], notes: [], places: [], products: [], sales: [], expenses: [],
-  set: { negocio: 'GL Money', tel: '', pin: '', stockMin: 3, envioTotal: 0, envioCant: 0 }, ruta: [],
+  clients: [], loans: [], payments: [], notes: [], places: [],
+  set: { negocio: 'GL Money', tel: '' }, ruta: [],
   sync: { outbox: {}, last: null, lastError: null, state: 'nosession' },
-  ui: { mode: 'cobros', tab: 'home', filter: 'todos', q: '', nq: '', routeOpen: true, invTab: 'inv-res', invQ: '', invCat: 'todos', saleQ: '', confFilter: 'todas', ownerUntil: 0, metricPeriod: 'semanal' }
+  ui: { tab: 'home', filter: 'todos', q: '', nq: '', routeOpen: true, metricPeriod: 'semanal' }
 };
 
 function openDB() {
@@ -120,109 +115,67 @@ const client = id => S.clients.find(c => c.id === id);
 const loan = id => S.loans.find(l => l.id === id);
 const payOf = id => S.payments.filter(p => p.loanId === id).sort((a, b) => a.fecha.localeCompare(b.fecha));
 
+/* crédito abierto: sin N.º de cuotas; se cobra el interés cada periodo y el capital cuando se pueda */
+const isOpen = l => !+l.nCuotas;
+function dueAt(l, k) {
+  const b = parseD(l.fecha), d = new Date(b);
+  if (l.frecuencia === 'Mensual') { d.setMonth(b.getMonth() + k); if (d.getDate() !== b.getDate()) d.setDate(0); }
+  else d.setDate(b.getDate() + k * ({ Diario: 1, Semanal: 7, Quincenal: 15 }[l.frecuencia] || 7));
+  return d;
+}
 function dueDates(l) {
-  const b = parseD(l.fecha), out = [];
-  for (let k = 1; k <= l.nCuotas; k++) {
-    const d = new Date(b);
-    if (l.frecuencia === 'Mensual') { d.setMonth(b.getMonth() + k); if (d.getDate() !== b.getDate()) d.setDate(0); }
-    else d.setDate(b.getDate() + k * ({ Diario: 1, Semanal: 7, Quincenal: 15 }[l.frecuencia] || 7));
-    out.push(d);
-  }
+  if (isOpen(l)) return [];
+  const out = [];
+  for (let k = 1; k <= +l.nCuotas; k++) out.push(dueAt(l, k));
   return out;
+}
+/* periodos de interés ya vencidos hasta una fecha (créditos abiertos) */
+function openDues(l, asOf) {
+  let k = 0, n = 0;
+  while (k++ < 3660) { if (dueAt(l, k) <= eod(asOf)) n++; else break; }
+  return n;
 }
 function calc(l, pays, asOf) {
   pays = (pays || payOf(l.id)); asOf = asOf || new Date();
-  const n = l.nCuotas, cuota = l.total / n, dues = dueDates(l);
-  const it = Math.max(0, l.total - l.prestado), ip = it / n;
+  const abierto = isOpen(l), n = +l.nCuotas || 0;
+  const cuota = abierto ? l.prestado * (+l.tasa || 0) / 100 : n > 0 ? l.total / n : 0;
+  const ip = abierto ? cuota : n > 0 ? (l.total - l.prestado) / n : 0;
+  const it = abierto ? Infinity : Math.max(0, l.total - l.prestado);
+  const dues = dueDates(l);
+  const dcAt = d => abierto ? openDues(l, d) : dues.filter(x => x <= eod(d)).length;
   let abon = 0, intPaid = 0, capPaid = 0;
   for (const p of pays) {
-    const dc = dues.filter(d => d <= eod(new Date(p.fecha))).length;
-    const accrued = Math.min(it, ip * Math.max(1, dc));
+    const dc = dcAt(new Date(p.fecha));
+    const accrued = abierto ? cuota * Math.max(1, dc) : Math.min(it, ip * Math.max(1, dc));
     let ipart;
     if (p.abonoA === 'Capital') ipart = 0;
-    else if (p.abonoA === 'Interés') ipart = Math.min(p.monto, it - intPaid);
-    else ipart = Math.min(p.monto, Math.max(0, accrued - intPaid));
-    ipart = Math.max(0, Math.min(ipart, it - intPaid));
+    else if (p.abonoA === 'Interés') ipart = Math.max(0, Math.min(p.monto, it - intPaid));
+    else ipart = Math.max(0, Math.min(p.monto, Math.max(0, accrued - intPaid)));
     const cpart = Math.max(0, Math.min(p.monto - ipart, l.prestado - capPaid));
     intPaid += ipart; capPaid += cpart; abon += p.monto;
   }
-  const capPend = l.prestado - capPaid, intPend = it - intPaid, saldo = Math.max(0, capPend + intPend);
-  const paid = Math.min(n, Math.floor(abon / cuota + 1e-6));
-  const dueCount = dues.filter(d => d <= eod(asOf)).length;
-  const vencidas = Math.max(0, dueCount - paid);
-  const next = paid < n ? dues[paid] : null;
-  const debido = Math.max(0, Math.min(saldo, dueCount * cuota - abon));
+  const capPend = Math.max(0, l.prestado - capPaid);
+  const dueCount = dcAt(asOf);
+  const intPend = abierto ? Math.max(0, cuota * dueCount - intPaid) : Math.max(0, it - intPaid);
+  const saldo = capPend + intPend;
+  let paid, vencidas, next, debido;
+  if (abierto) {
+    paid = cuota > 0 ? Math.floor(intPaid / cuota + 1e-6) : 0;
+    vencidas = Math.max(0, dueCount - paid);
+    next = dueAt(l, Math.max(paid, dueCount) + 1);
+    if (paid < dueCount) next = dueAt(l, paid + 1);
+    debido = intPend;
+  } else {
+    paid = Math.min(n, Math.floor(abon / cuota + 1e-6));
+    vencidas = Math.max(0, dueCount - paid);
+    next = paid < n ? dues[paid] : null;
+    debido = Math.max(0, Math.min(saldo, dueCount * cuota - abon));
+  }
   const late = vencidas > 0 && next && next < sod(asOf);
   const estado = saldo < 0.5 ? 'pagado' : late ? 'vencido' : vencidas > 0 ? 'hoy' : 'aldia';
-  return { n, cuota, dues, it, abon, capPend, intPend, saldo, paid, vencidas, next, venc: dues[n - 1], debido, estado, late };
+  return { n, cuota, dues, it: abierto ? null : it, abon, capPend, intPend, saldo, paid, vencidas, next, venc: abierto ? null : dues[n - 1], debido, estado, late, abierto };
 }
 const enriched = () => S.loans.map(l => ({ l, c: calc(l), cl: client(l.clientId) })).filter(x => x.cl);
-
-/* ============ inventario (app independiente) ============ */
-const INV_TABS = ['inv-res', 'inv-prod', 'inv-vent', 'inv-gast'];
-const isInvTab = t => INV_TABS.includes(t);
-const TALLAS = ['Única', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '36', '37', '38', '39', '40', '41', '42'];
-const CATS = ['Camisas', 'Camisetas', 'Camibuzos', 'Buzos', 'Sudaderas', 'Gorras', 'Pantalones', 'Jeans', 'Vestidos', 'T-shirts', 'Chaquetas', 'Zapatos', 'Accesorios', 'Niños', 'Otro'];
-const invoiceChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-function genInvoice(date) {
-  const d = date || new Date();
-  for (;;) {
-    const b = new Uint8Array(6); (crypto && crypto.getRandomValues) ? crypto.getRandomValues(b) : b.forEach((_, i) => b[i] = Math.random() * 256);
-    const id = `F${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${[...b].map(x => invoiceChars[x % 32]).join('')}`;
-    if (!S.sales.some(s => s.factura === id)) return id;
-  }
-}
-const salePend = s => Math.max(0, (+s.total || 0) - (+s.abonado || 0));
-const saleConf = s => s && s.conf === 'pendiente' ? 'pendiente' : 'confirmado';
-/* aviso de stock: umbral global y umbral por prenda */
-const defaultMin = () => S.set.stockMin == null ? 3 : Math.max(0, +S.set.stockMin || 0);
-const stockMin = p => p && p.min != null ? Math.max(0, +p.min || 0) : defaultMin();
-const isOut = p => (+p.cantidad || 0) <= 0;
-const isLow = p => !isOut(p) && (+p.cantidad || 0) <= stockMin(p);
-const lowProducts = () => S.products.filter(p => isOut(p) || isLow(p)).sort((a, b) => (+a.cantidad || 0) - (+b.cantidad || 0) || a.nombre.localeCompare(b.nombre));
-function invStats() {
-  const p = S.products, sv = S.sales, ex = S.expenses, today = new Date();
-  const inMonth = d => { const x = new Date(d); return x.getMonth() === today.getMonth() && x.getFullYear() === today.getFullYear(); };
-  const unidades = sum(p, x => +x.cantidad || 0);
-  const valorVenta = sum(p, x => (+x.cantidad || 0) * (+x.precio || 0));
-  const valorCosto = sum(p, x => (+x.cantidad || 0) * (+x.costo || 0));
-  const esperada = valorVenta - valorCosto;
-  const realizada = sum(sv, s => +s.ganancia || 0);
-  const hoy = sv.filter(s => sameDay(new Date(s.fecha), today));
-  const mes = sv.filter(s => inMonth(s.fecha));
-  const gastos = sum(ex, e => +e.valor || 0);
-  const categ = {};
-  p.forEach(x => { const k = x.categoria || 'General'; categ[k] = categ[k] || { n: 0, u: 0, v: 0 }; categ[k].n++; categ[k].u += +x.cantidad || 0; categ[k].v += (+x.cantidad || 0) * (+x.precio || 0); });
-  return {
-    unidades, valorVenta, valorCosto, esperada, realizada, neta: realizada - gastos,
-    ganHoy: sum(hoy, s => +s.ganancia || 0), ventasHoy: hoy.length,
-    ventasMes: sum(mes, s => +s.total || 0), nVentasMes: mes.length,
-    pendiente: sum(sv.filter(s => s.estado === 'pendiente'), salePend),
-    nPend: sv.filter(s => s.estado === 'pendiente').length,
-    gastos, gastosMes: sum(ex.filter(e => inMonth(e.fecha)), e => +e.valor || 0),
-    margen: valorVenta ? esperada / valorVenta * 100 : 0, categ, bajo: lowProducts().length, agotados: S.products.filter(isOut).length
-  };
-}
-/* acceso de dueño: se activa con el PIN de ajustes y dura 30 min */
-const ownerActive = () => !String(S.set.pin || '').trim() || (S.ui.ownerUntil && Date.now() < S.ui.ownerUntil);
-function ownerGate(fn) {
-  if (ownerActive()) return fn();
-  const el = sheet('Solo dueño', `<form id="of"><p class="hint">Ingresa tu PIN para vender y modificar el inventario.</p>
-    <label class="field"><span>PIN de dueño</span><input name="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" required></label>
-    <button class="btn pri blk" type="submit">${ico('shield')} Desbloquear</button></form>`);
-  $('#of', el).addEventListener('submit', e => {
-    e.preventDefault();
-    if (String(new FormData(e.target).get('pin')).trim() !== String(S.set.pin).trim()) return toast('PIN incorrecto');
-    S.ui.ownerUntil = Date.now() + 30 * 60 * 1000;
-    closeSheet(el); renderInv(); fn(); toast('Modo dueño activo por 30 min');
-  });
-  setTimeout(() => { const i = $('input', el); i && i.focus(); }, 420);
-}
-const ownerBadge = () => {
-  const pin = String(S.set.pin || '').trim();
-  const label = !pin ? 'Sin PIN · pon uno en Ajustes' : ownerActive() ? 'Modo dueño activo' : 'Solo lectura · toca para desbloquear';
-  return `<button class="owner-badge ${pin && ownerActive() ? 'on' : ''}" data-a="owner">${ico(pin && ownerActive() ? 'shield' : 'lock')}<span>${label}</span></button>`;
-};
 
 /* ============ UI base ============ */
 let toastT;
@@ -378,11 +331,14 @@ const chipOf = c => c.estado === 'pagado' ? '<span class="chip acc">Pagado</span
     : c.estado === 'hoy' ? '<span class="chip warn">Hoy</span>' : '<span class="chip ok">Al día</span>';
 function rowLoan({ l, c, cl }) {
   const amt = c.estado === 'pagado' ? 0 : (c.debido > 0.5 ? c.debido : c.saldo);
-  return `<button class="row glass" data-a="loan" data-id="${l.id}">${avatar(cl)}<div class="mid"><div class="t">${esc(cl.nombre)}</div><div class="s">Cuota ${m0(c.cuota)} · ${c.next ? 'próx. ' + fmtS(c.next) : 'sin cuotas'} · ${c.paid}/${c.n}</div></div><div class="r"><b class="num">${m0(amt)}</b>${chipOf(c)}</div></button>`;
+  const sub = c.abierto
+    ? `Interés ${m0(c.cuota)} · ${String(l.frecuencia || '').toLowerCase()} · ${c.next ? 'próx. ' + fmtS(c.next) : 'sin vencimiento'}`
+    : `Cuota ${m0(c.cuota)} · ${c.next ? 'próx. ' + fmtS(c.next) : 'sin cuotas'} · ${c.paid}/${c.n}`;
+  return `<button class="row glass" data-a="loan" data-id="${l.id}">${avatar(cl)}<div class="mid"><div class="t">${esc(cl.nombre)}</div><div class="s">${sub}</div></div><div class="r"><b class="num">${m0(amt)}</b>${chipOf(c)}</div></button>`;
 }
 
 function renderHome() {
-  const all = enriched(), act = all.filter(x => x.c.estado !== 'pagado'), ik = invStats();
+  const all = enriched(), act = all.filter(x => x.c.estado !== 'pagado');
   const porCobrar = sum(act, x => x.c.saldo), contratado = sum(act, x => x.l.total), cobrado = sum(act, x => x.c.abon);
   const today = new Date();
   const hoy = S.payments.filter(p => sameDay(new Date(p.fecha), today));
@@ -392,7 +348,9 @@ function renderHome() {
   const prox = act.filter(x => x.c.debido <= 0.5 && x.c.next && dayDiff(x.c.next, today) <= 7).sort((a, b) => a.c.next - b.c.next);
   const pct = contratado ? Math.min(100, cobrado / contratado * 100) : 0;
   const cnt = k => all.filter(x => x.c.estado === k).length, nTot = all.length || 1;
-  const prestadoAct = sum(act, x => x.l.prestado), interesAct = sum(act, x => x.l.total - x.l.prestado);
+  const prestadoAct = sum(act, x => x.l.prestado);
+  const intCerrado = sum(act.filter(x => !x.c.abierto), x => x.l.total - x.l.prestado);
+  const abiertos = act.filter(x => x.c.abierto), intMensual = sum(abiertos, x => x.c.cuota);
   const prestadoAll = sum(all, x => x.l.prestado), totalAll = sum(all, x => x.l.total), cobradoAll = sum(S.payments, p => p.monto);
   const morosidad = act.length ? dueNow.filter(x => x.c.late).length / act.length * 100 : 0;
   const ticket = all.length ? prestadoAll / all.length : 0;
@@ -410,7 +368,7 @@ function renderHome() {
   <div class="stats" style="margin-top:12px"><div class="stat glass"><div class="lbl">Cobrado este mes</div><div class="val num">${m0(sum(mes, p => p.monto))}</div></div><div class="stat glass"><div class="lbl">Cobros pendientes</div><div class="val num">${dueNow.length}</div></div></div>
   <div class="kpis">
     <div class="kpi glass"><div class="lbl">Capital en calle</div><div class="val num">${m0(prestadoAct)}</div><small>${act.length} activos</small></div>
-    <div class="kpi glass"><div class="lbl">Intereses</div><div class="val num">${m0(interesAct)}</div><small>proyectados</small></div>
+    <div class="kpi glass"><div class="lbl">Intereses</div><div class="val num">${m0(intCerrado + intMensual)}</div><small>${intCerrado && abiertos.length ? 'cuotas + mensual' : intCerrado ? 'proyectados' : abiertos.length ? `al mes · ${abiertos.length} abierto${abiertos.length === 1 ? '' : 's'}` : 'proyectados'}</small></div>
     <div class="kpi glass"><div class="lbl">Cobrado total</div><div class="val num">${m0(cobradoAll)}</div><small>${S.payments.length} pagos</small></div>
     <div class="kpi glass"><div class="lbl">Clientes</div><div class="val num">${S.clients.length}</div><small>${all.length} crédito${all.length === 1 ? '' : 's'}</small></div>
     <div class="kpi glass"><div class="lbl">Morosidad</div><div class="val num" style="${morosidad > 25 ? 'color:var(--bad)' : ''}">${morosidad.toFixed(0)}%</div><small>${dueNow.filter(x => x.c.late).length} atrasados</small></div>
@@ -421,13 +379,12 @@ function renderHome() {
   <div class="panel glass"><h4><span>Estado de cartera</span><em>${all.length} crédito${all.length === 1 ? '' : 's'}</em></h4>
     <div class="dist">${D.map(([k, , c]) => cnt(k) ? `<i style="width:${cnt(k) / nTot * 100}%;background:${c}"></i>` : '').join('')}</div>
     <div class="legend">${D.map(([k, t, c]) => `<div><s style="background:${c}"></s>${t}<b>${cnt(k)}</b></div>`).join('')}</div>
-    <div class="legend" style="margin-top:12px;padding-top:12px;border-top:1px solid rgba(212,175,55,.14)"><div>Prestado total<b>${m0(prestadoAll)}</b></div><div>A recibir total<b>${m0(totalAll)}</b></div></div></div>
+    <div class="legend" style="margin-top:12px;padding-top:12px;border-top:1px solid rgba(212,175,55,.14)"><div>Prestado total<b>${m0(prestadoAll)}</b></div><div>Total contratado<b>${m0(totalAll)}</b></div></div></div>
   ${topDeb.length ? `<div class="panel glass"><h4><span>Mayor saldo pendiente</span></h4>${topDeb.map(x => `<div class="prow" data-a="loan" data-id="${x.l.id}"><div class="pi">${esc((x.cl.nombre || '?')[0].toUpperCase())}</div><div class="pm"><b>${esc(x.cl.nombre)}</b><small>${esc(x.l.codigo || '')} · ${x.l.frecuencia}</small></div><div class="pv g num">${m0(x.c.saldo)}</div></div>`).join('')}</div>` : ''}
   ${ult.length ? `<div class="panel glass"><h4><span>Últimos pagos</span><em>${S.payments.length} en total</em></h4>${ult.map(p => { const { l, c } = nm(p.loanId); return `<div class="prow" ${l ? `data-a="loan" data-id="${l.id}"` : ''}><div class="pi">${esc(((c && c.nombre) || '?')[0].toUpperCase())}</div><div class="pm"><b>${esc((c && c.nombre) || 'Cliente')}</b><small>${fmtD(new Date(p.fecha))} · ${esc(p.recibo || '')}</small></div><div class="pv num">+${m0(p.monto)}</div></div>`; }).join('')}</div>` : ''}
   <h3 class="sec"><span>Para cobrar</span><span>${dueNow.length}</span></h3>
   <div class="list">${dueNow.length ? dueNow.map(rowLoan).join('') : empty('check', 'Sin cobros pendientes.')}</div>
   ${prox.length ? `<h3 class="sec"><span>Próximos 7 días</span><span>${prox.length}</span></h3><div class="list">${prox.map(rowLoan).join('')}</div>` : ''}
-  <div class="panel glass inv-entry" data-a="open-inv"><div class="lbl">GL Inventario · app aparte</div><div class="inv-entry-row"><div><b>Valor de la mercancía</b><span>${ik.unidades} unidades · ${m0(ik.pendiente)} por cobrar</span></div><b class="num">${m0(ik.valorVenta)}</b></div><div class="inv-entry-go">Abrir inventario ${ico('box')}</div></div>
   <div class="quote"><b>GL</b> Money · cada peso cuenta</div>`;
 }
 
@@ -460,17 +417,15 @@ function metricPeriods(mode, n) {
 function metricsData(mode) {
   const periods = metricPeriods(mode, mode === 'mensual' ? 12 : 8);
   const idx = new Map(periods.map((p, i) => [p.key, i]));
-  const bins = periods.map(p => ({ ...p, cobros: 0, n: 0, creditos: 0, capital: 0, clientes: 0, ganancia: 0 }));
+  const bins = periods.map(p => ({ ...p, cobros: 0, n: 0, creditos: 0, capital: 0, clientes: 0, interes: 0 }));
   const add = (arr, fn) => arr.forEach(x => {
     const d = metricDate(x.fecha); if (!d) return;
     const i = idx.get(metricKey(d, mode)); if (i == null) return;
     fn(bins[i], x);
   });
   add(S.payments, (b, p) => { b.cobros += +p.monto || 0; b.n++; });
-  add(S.loans, (b, l) => { b.creditos++; b.capital += +l.prestado || 0; });
+  add(S.loans, (b, l) => { b.creditos++; b.capital += +l.prestado || 0; b.interes += isOpen(l) ? l.prestado * (+l.tasa || 0) / 100 : Math.max(0, (+l.total || 0) - (+l.prestado || 0)); });
   add(S.clients, b => { b.clientes++; });
-  add(S.sales, (b, s) => { b.ganancia += +s.ganancia || 0; });
-  add(S.expenses, (b, e) => { b.ganancia -= +e.valor || 0; });
   return bins;
 }
 const metricPct = (cur, prev) => {
@@ -481,7 +436,7 @@ const metricPct = (cur, prev) => {
 function renderMetrics() {
   const mode = S.ui.metricPeriod;
   const bins = metricsData(mode);
-  const z = () => ({ cobros: 0, n: 0, creditos: 0, capital: 0, clientes: 0, ganancia: 0 });
+  const z = () => ({ cobros: 0, n: 0, creditos: 0, capital: 0, clientes: 0, interes: 0 });
   const cur = bins[bins.length - 1] || z(), prev = bins[bins.length - 2] || z();
   const act = enriched().filter(x => x.c.estado !== 'pagado');
   const mor = act.length ? act.filter(x => x.c.late).length / act.length * 100 : 0;
@@ -496,12 +451,12 @@ function renderMetrics() {
     <div class="kpi glass"><div class="lbl">Créditos nuevos</div><div class="val num">${cur.creditos}</div>${growth(cur.creditos, prev.creditos)}</div>
     <div class="kpi glass"><div class="lbl">Capital prestado</div><div class="val num">${m0(cur.capital)}</div><small>en el periodo</small></div>
     <div class="kpi glass"><div class="lbl">Clientes nuevos</div><div class="val num">${cur.clientes}</div>${growth(cur.clientes, prev.clientes)}</div>
-    <div class="kpi glass"><div class="lbl">Ganancia neta</div><div class="val num">${m0(cur.ganancia)}</div><small>ventas − gastos</small></div>
+    <div class="kpi glass"><div class="lbl">Interés proyectado</div><div class="val num">${m0(cur.interes)}</div><small>créditos del periodo</small></div>
   </div>
   <div class="panel glass"><h4><span>Cobros · ${mode === 'mensual' ? 'últimos 12 meses' : 'últimas 8 semanas'}</span><em class="num">${m0(sum(bins, b => b.cobros))}</em></h4>
     <div class="chart">${bins.map((b, i) => `<div class="col ${b.cobros ? '' : 'z'} ${i === bins.length - 1 ? 't' : ''}"><div class="chart-v num">${b.cobros ? m0(b.cobros) : ''}</div><i style="height:${b.cobros ? Math.max(6, b.cobros / max * 62) : 3}px"></i><span>${b.label}</span></div>`).join('')}</div></div>
   <div class="panel glass"><h4><span>Detalle ${mode === 'mensual' ? 'mensual' : 'semanal'}</span><em>${bins.length} periodos</em></h4>
-    ${bins.slice().reverse().map(b => `<div class="prow"><div class="pi" style="font-size:11px">${esc(b.label)}</div><div class="pm"><b class="num">${m0(b.cobros)} cobrado</b><small>${b.n} cobros · ${b.creditos} créditos · ${b.clientes} clientes</small></div><div class="pv g num">${m0(b.ganancia)}</div></div>`).join('')}</div>
+    ${bins.slice().reverse().map(b => `<div class="prow"><div class="pi" style="font-size:11px">${esc(b.label)}</div><div class="pm"><b class="num">${m0(b.cobros)} cobrado</b><small>${b.n} cobros · ${b.creditos} créditos · ${b.clientes} clientes</small></div><div class="pv g num">${m0(b.interes)}</div></div>`).join('')}</div>
   <div class="panel glass"><h4><span>Salud del negocio</span></h4>
     <div class="legend"><div>Morosidad<b style="color:${mor > 25 ? 'var(--bad)' : 'var(--txt)'}">${mor.toFixed(0)}%</b></div><div>Créditos activos<b>${act.length}</b></div><div>Clientes totales<b>${S.clients.length}</b></div><div>Pagos totales<b>${S.payments.length}</b></div></div></div>
   <div class="quote"><b>GL</b> Money · cada peso cuenta</div>`;
@@ -533,8 +488,8 @@ function openLoan(id) {
   const el = sheet('Crédito', () => {
     const l = loan(id); if (!l) { closeSheet(el); return ''; }
     const cl = client(l.clientId) || { nombre: '—' }, pays = payOf(l.id), c = calc(l, pays);
-    const wa = `https://wa.me/${phoneDigits(cl.tel)}?text=${encodeURIComponent(`Hola ${String(cl.nombre).split(' ')[0]}, te recuerdo tu cuota de ${m0(c.debido > 0.5 ? c.debido : c.cuota)} del crédito ${l.codigo}. Saldo total: ${m0(c.saldo)}. ¡Gracias!`)}`;
-    const ring = Array.from({ length: c.n }, (_, i) => `<i class="${i < c.paid ? 'd' : i < c.paid + c.vencidas && c.late ? 'o' : ''}"></i>`).join('');
+    const wa = `https://wa.me/${phoneDigits(cl.tel)}?text=${encodeURIComponent(`Hola ${String(cl.nombre).split(' ')[0]}, te recuerdo tu pago de ${m0(c.debido > 0.5 ? c.debido : c.cuota)} del crédito ${l.codigo}. Saldo total: ${m0(c.saldo)}. ¡Gracias!`)}`;
+    const ring = c.abierto ? '' : Array.from({ length: c.n }, (_, i) => `<i class="${i < c.paid ? 'd' : i < c.paid + c.vencidas && c.late ? 'o' : ''}"></i>`).join('');
     const ln = (a, b, cls = '') => `<div class="ln ${cls}"><span>${a}</span><b class="num">${b}</b></div>`;
     return `
     <div class="head-c">${avatar(cl, 'lg')}<div style="flex:1;min-width:0"><h3>${esc(cl.nombre)}</h3><p>${cl.doc ? 'ID ' + esc(cl.doc) : ''}${cl.doc && cl.tel ? ' · ' : ''}${esc(cl.tel || '')}</p></div>${chipOf(c)}</div>
@@ -543,12 +498,14 @@ function openLoan(id) {
       ${cl.lat != null ? `<button class="btn sm" data-a="nav" data-k="c:${cl.id}">${ico('nav')} Ir</button>` : ''}
       <button class="btn sm" data-a="client" data-id="${cl.id}">${ico('user')} Cliente</button>
     </div>
-    <div class="ring">${ring}</div>
+    ${ring ? `<div class="ring">${ring}</div>` : ''}
     <div class="stmt glass">
       ${ln('ID del crédito', esc(l.codigo))}${ln('Fecha del crédito', fmtD(parseD(l.fecha)))}
-      ${ln('Próxima cuota', c.next ? fmtD(c.next) : '—')}${ln('Vencimiento', fmtD(c.venc))}
-      ${ln('Cuotas vencidas', c.vencidas)}${ln('Cuotas pagadas', c.paid + '/' + c.n)}${ln('Frecuencia', esc(l.frecuencia))}
-      ${ln('Valor cuota', m2(c.cuota))}${ln('Total prestado', m2(l.prestado))}${ln('Prestado + intereses', m2(l.total))}${ln('Total abonado', m2(c.abon))}
+      ${ln('Modalidad', c.abierto ? `Interés ${String(l.frecuencia || '').toLowerCase()} · sin cierre` : 'Cuotas fijas')}
+      ${ln('Próxima cuota', c.next ? fmtD(c.next) : '—')}${c.abierto ? '' : ln('Vencimiento', fmtD(c.venc))}
+      ${c.abierto ? ln('Intereses vencidos', c.vencidas) + ln('Intereses pagados', c.paid + ' periodo' + (c.paid === 1 ? '' : 's')) : ln('Cuotas vencidas', c.vencidas) + ln('Cuotas pagadas', c.paid + '/' + c.n)}
+      ${ln('Frecuencia', esc(l.frecuencia))}
+      ${ln(c.abierto ? 'Interés por periodo' : 'Valor cuota', m2(c.cuota))}${ln('Total prestado', m2(l.prestado))}${c.abierto ? '' : ln('Prestado + intereses', m2(l.total))}${ln('Total abonado', m2(c.abon))}
       <div class="sep"></div>
       ${ln('Deuda a capital', m2(c.capPend))}${ln('Interés pendiente', m2(c.intPend))}${ln('Saldo total', m2(c.saldo), 'big')}
     </div>
@@ -565,10 +522,10 @@ function openPayForm(loanId) {
   const l = loan(loanId), c = calc(l);
   const def = c.debido > 0.5 ? c.debido : Math.min(c.cuota, c.saldo);
   const el = sheet('Registrar pago', `<form id="pf">
-    <div class="calc glass"><div><span>Cuota</span><b class="num">${m2(c.cuota)}</b></div><div><span>Saldo total</span><b class="num">${m2(c.saldo)}</b></div></div>
+    <div class="calc glass"><div><span>${c.abierto ? 'Interés por periodo' : 'Cuota'}</span><b class="num">${m2(c.cuota)}</b></div><div><span>Saldo total</span><b class="num">${m2(c.saldo)}</b></div></div>
     <label class="field"><span>Monto abonado</span><input name="monto" type="number" inputmode="decimal" step="any" min="0.01" required value="${Math.round(def * 100) / 100}"></label>
     <label class="field"><span>Fecha y hora</span><input name="fecha" type="datetime-local" required value="${toLocalDT(new Date())}"></label>
-    <div class="two"><label class="field"><span>Método</span><select name="metodo">${['Efectivo', 'Transferencia', 'Nequi', 'Daviplata', 'Addi', 'Otro'].map(x => `<option>${x}</option>`).join('')}</select></label>
+    <div class="two"><label class="field"><span>Método</span><select name="metodo">${['Efectivo', 'Transferencia'].map(x => `<option>${x}</option>`).join('')}</select></label>
     <label class="field"><span>Abono a</span><select name="abonoA"><option value="Interés y Capital">Interés y Capital</option><option value="Capital">Solo capital</option><option value="Interés">Solo interés</option></select></label></div>
     <button class="btn ok blk" type="submit">${ico('check')} Guardar pago</button></form>`);
   $('#pf', el).addEventListener('submit', async e => {
@@ -612,7 +569,8 @@ async function drawReceipt(l, cl, pays, idx) {
   g.fillStyle = '#000'; g.font = F('500', 40); g.fillText(fit(cl.nombre, 630), 225, 497);
   g.font = F('500', 38); g.textAlign = 'right'; g.fillText(fit(cl.doc || '—', 600), 860, 555); g.textAlign = 'left';
   g.fillStyle = gold(40, 860); g.fillRect(40, 585, 820, 3);
-  const rows = [['ID del crédito', l.codigo], ['Fecha del crédito', fmtD(parseD(l.fecha)).toUpperCase()], ['Próxima cuota', c.next ? fmtD(c.next) : '—'], ['Vencimiento', fmtD(c.venc)], ['Cuotas vencidas', c.vencidas], ['Cuotas pagadas', c.paid + '/' + c.n], ['Frecuencia', l.frecuencia], ['Valor cuota', m2(c.cuota)], ['Total prestado', m2(l.prestado)], ['Prestado + intereses', m2(l.total)], ['Total abonado', m2(c.abon)]];
+  const rows = c.abierto ? [['ID del crédito', l.codigo], ['Fecha del crédito', fmtD(parseD(l.fecha)).toUpperCase()], ['Modalidad', 'Interés ' + String(l.frecuencia || '').toLowerCase() + ' · sin cierre'], ['Próxima cuota', c.next ? fmtD(c.next) : '—'], ['Intereses vencidos', c.vencidas], ['Intereses pagados', c.paid + ' periodo' + (c.paid === 1 ? '' : 's')], ['Frecuencia', l.frecuencia], ['Interés por periodo', m2(c.cuota)], ['Total prestado', m2(l.prestado)], ['Total abonado', m2(c.abon)]]
+    : [['ID del crédito', l.codigo], ['Fecha del crédito', fmtD(parseD(l.fecha)).toUpperCase()], ['Próxima cuota', c.next ? fmtD(c.next) : '—'], ['Vencimiento', fmtD(c.venc)], ['Cuotas vencidas', c.vencidas], ['Cuotas pagadas', c.paid + '/' + c.n], ['Frecuencia', l.frecuencia], ['Valor cuota', m2(c.cuota)], ['Total prestado', m2(l.prestado)], ['Prestado + intereses', m2(l.total)], ['Total abonado', m2(c.abon)]];
   const rows2 = [['Deuda a capital', m2(c.capPend)], ['Interés pendiente', m2(c.intPend)], ['Saldo total', m2(c.saldo)]];
   const sep = yy => { g.fillStyle = '#e8d9ab'; g.fillRect(80, yy, 780, 2); };
   const draw = (arr, y0, boldLast) => arr.forEach(([a, b2], i) => { const bold = boldLast && i === arr.length - 1; g.textAlign = 'left'; g.fillStyle = '#444'; g.font = F('400', 31); g.fillText(a, 80, y0 + i * 56); g.fillStyle = '#000'; g.font = F(bold ? '800' : '400', bold ? 42 : 37); g.textAlign = 'right'; g.fillText(String(b2), 860, y0 + i * 56); g.textAlign = 'left'; });
@@ -683,28 +641,50 @@ function openClient(id) {
 /* ---- crédito (form) ---- */
 function openLoanForm(id, presetClient) {
   const base = id ? loan(id) : { fecha: toISO(new Date()), frecuencia: 'Semanal', nCuotas: 4 };
+  const abierto0 = isOpen(base);
   const cid = base.clientId || presetClient || '';
   const st = {}, cs = {};
   const d = new Date(), code = () => `${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join('')}`;
-  const pct0 = base.prestado ? ((base.total - base.prestado) / base.prestado * 100).toFixed(2) : '20';
+  const pct0 = base.tasa != null ? +base.tasa : base.prestado ? ((base.total - base.prestado) / base.prestado * 100).toFixed(2) : '20';
   const el = sheet(id ? 'Editar crédito' : 'Nuevo crédito', `<form id="lf">
     <label class="field"><span>Cliente</span><select name="cid" id="cid">${id ? '' : '<option value="__new">➕ Nuevo cliente…</option>'}${S.clients.slice().sort((a, b) => a.nombre.localeCompare(b.nombre)).map(c => `<option value="${c.id}" ${c.id === cid ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></label>
     <div id="newCl" ${cid || id ? 'hidden' : ''}>${clientFields({})}</div>
+    <label class="field"><span>Modalidad</span><select name="mod" id="lmod"><option value="cuotas" ${!abierto0 ? 'selected' : ''}>Cuotas fijas</option><option value="interes" ${abierto0 ? 'selected' : ''}>Solo interés · sin fecha de cierre</option></select></label>
+    <p class="hint" id="modHint">${abierto0 ? 'El cliente paga el interés cada periodo y el capital cuando pueda. No hay fecha de cierre.' : 'El crédito se divide en cuotas iguales hasta saldarlo.'}</p>
     <div class="two"><label class="field"><span>Monto prestado</span><input name="prestado" id="lp" type="number" inputmode="decimal" step="any" min="1" required value="${base.prestado || ''}"></label>
-    <label class="field"><span>Interés %</span><input id="li" type="number" inputmode="decimal" step="any" min="0" value="${pct0}"></label></div>
-    <label class="field"><span>Total a pagar (prestado + intereses)</span><input name="total" id="lt" type="number" inputmode="decimal" step="any" min="1" required value="${base.total || ''}"></label>
-    <div class="two"><label class="field"><span>N.º de cuotas</span><input name="n" id="ln" type="number" inputmode="numeric" min="1" step="1" required value="${base.nCuotas}"></label>
-    <label class="field"><span>Frecuencia</span><select name="frec">${['Diario', 'Semanal', 'Quincenal', 'Mensual'].map(x => `<option ${x === base.frecuencia ? 'selected' : ''}>${x}</option>`).join('')}</select></label></div>
+    <label class="field"><span id="lblInt">${abierto0 ? 'Interés % por periodo' : 'Interés %'}</span><input id="li" type="number" inputmode="decimal" step="any" min="0" value="${pct0}"></label></div>
+    <label class="field" id="rowTotal" ${abierto0 ? 'hidden' : ''}><span>Total a pagar (prestado + intereses)</span><input name="total" id="lt" type="number" inputmode="decimal" step="any" min="1" ${abierto0 ? '' : 'required'} value="${base.total || ''}"></label>
+    <div class="two"><label class="field" id="rowN" ${abierto0 ? 'hidden' : ''}><span>N.º de cuotas</span><input name="n" id="ln" type="number" inputmode="numeric" min="1" step="1" ${abierto0 ? '' : 'required'} value="${base.nCuotas || 4}"></label>
+    <label class="field"><span>Frecuencia</span><select name="frec" id="lfrec">${['Diario', 'Semanal', 'Quincenal', 'Mensual'].map(x => `<option ${x === base.frecuencia ? 'selected' : ''}>${x}</option>`).join('')}</select></label></div>
     <label class="field"><span>Fecha del crédito</span><input name="fecha" type="date" required value="${base.fecha}"></label>
-    <div class="calc glass"><div><span>Valor cuota</span><b class="num" id="cq">$0.00</b></div><div><span>Intereses</span><b class="num" id="ci">$0.00</b></div></div>
+    <div class="calc glass"><div><span id="lblCq">${abierto0 ? 'Interés por periodo' : 'Valor cuota'}</span><b class="num" id="cq">$0.00</b></div><div id="ciBox" ${abierto0 ? 'style="display:none"' : ''}><span>Intereses</span><b class="num" id="ci">$0.00</b></div></div>
     <button class="btn pri blk" type="submit">${ico('check')} Guardar crédito</button></form>`, { full: true });
   const f = $('#lf', el), P = $('#lp', el), I = $('#li', el), T = $('#lt', el), N = $('#ln', el);
   bindPhotos($('#newCl', el), cs); bindLoc($('#newCl', el), cs);
-  const upd = () => { const t = +T.value, n = +N.value, p = +P.value; $('#cq', el).textContent = m2(n > 0 ? t / n : 0); $('#ci', el).textContent = m2(Math.max(0, t - p)); };
+  const upd = () => {
+    const p = +P.value || 0;
+    if ($('#lmod', el).value === 'interes') { $('#cq', el).textContent = m2(p * (+I.value || 0) / 100); return; }
+    const t = +T.value, n = +N.value;
+    $('#cq', el).textContent = m2(n > 0 ? t / n : 0); $('#ci', el).textContent = m2(Math.max(0, t - p));
+  };
   P.addEventListener('input', () => { if (I.value !== '') T.value = (+P.value * (1 + +I.value / 100)).toFixed(2); upd(); });
   I.addEventListener('input', () => { T.value = (+P.value * (1 + +I.value / 100)).toFixed(2); upd(); });
   T.addEventListener('input', () => { if (+P.value > 0) I.value = (((+T.value) / +P.value - 1) * 100).toFixed(2); upd(); });
   N.addEventListener('input', upd); upd();
+  $('#lmod', el).addEventListener('change', e => {
+    const ab = e.target.value === 'interes';
+    $('#rowTotal', el).hidden = ab;
+    $('#rowN', el).hidden = ab;
+    $('#lt', el).required = !ab;
+    $('#ln', el).required = !ab;
+    $('#lblInt', el).textContent = ab ? 'Interés % por periodo' : 'Interés %';
+    $('#lblCq', el).textContent = ab ? 'Interés por periodo' : 'Valor cuota';
+    $('#ciBox', el).style.display = ab ? 'none' : '';
+    $('#modHint', el).textContent = ab ? 'El cliente paga el interés cada periodo y el capital cuando pueda. No hay fecha de cierre.' : 'El crédito se divide en cuotas iguales hasta saldarlo.';
+    if (ab) { if (!id) $('#lfrec', el).value = 'Mensual'; }
+    else if (abierto0) { I.value = '20'; T.value = (+P.value * 1.2).toFixed(2); }
+    upd();
+  });
   $('#cid', el).addEventListener('change', e => { $('#newCl', el).hidden = e.target.value !== '__new'; });
   f.addEventListener('submit', async e => {
     e.preventDefault();
@@ -715,9 +695,15 @@ function openLoanForm(id, presetClient) {
       const c = { id: uid(), nombre: g('nombre'), doc: g('doc'), tel: g('tel'), dir: g('dir'), ref: g('ref'), lat: cs.lat ?? null, lng: cs.lng ?? null, fotoFachada: cs.fotoFachada || null, fotoPersona: cs.fotoPersona || null };
       await save('clients', c); clientId = c.id;
     }
-    const prestado = +fd.get('prestado'), total = +fd.get('total'), n = Math.max(1, Math.floor(+fd.get('n')));
-    if (!clientId || !(prestado > 0) || !(total >= prestado)) return toast('Revisa monto y total');
-    const l = { ...base, id: base.id || uid(), clientId, codigo: base.codigo || code(), fecha: fd.get('fecha'), frecuencia: fd.get('frec'), nCuotas: n, prestado, total };
+    const abierto = fd.get('mod') === 'interes';
+    const prestado = +fd.get('prestado');
+    const tasa = abierto ? +fd.get('li') || 0 : null;
+    const total = abierto ? prestado : +fd.get('total');
+    const n = abierto ? null : Math.max(1, Math.floor(+fd.get('n')));
+    if (!clientId || !(prestado > 0)) return toast('Revisa el monto prestado');
+    if (abierto && !(tasa > 0)) return toast('Escribe el interés % por periodo');
+    if (!abierto && !(total >= prestado)) return toast('Revisa monto y total');
+    const l = { ...base, id: base.id || uid(), clientId, codigo: base.codigo || code(), fecha: fd.get('fecha'), frecuencia: fd.get('frec'), nCuotas: n, tasa, prestado, total };
     await save('loans', l); closeSheet(el); refreshAll(); toast(id ? 'Crédito actualizado' : 'Crédito creado');
     if (!id) setTimeout(() => openLoan(l.id), 350);
   });
@@ -756,295 +742,6 @@ function openNoteForm(id) {
     if (!t && !x) return toast('Nota vacía');
     await save('notes', { ...base, id: base.id || uid(), titulo: t, texto: x, color: st.color, pin: st.pin, fecha: new Date().toISOString() });
     closeSheet(el); renderNotes();
-  });
-}
-
-/* ============ inventario · vistas ============ */
-function renderInv() {
-  const t = S.ui.invTab, v = $('#v-inv');
-  if (t === 'inv-res') v.innerHTML = invResumenHTML();
-  else if (t === 'inv-prod') {
-    v.innerHTML = `<div class="hd"><div><small>${S.products.length} prenda${S.products.length === 1 ? '' : 's'} · ${invStats().unidades} unidades</small><h1>Indumentaria</h1></div></div>
-    ${ownerBadge()}<label class="search"><span class="ico">${ico('search').replace(/<\/?span[^>]*>/g, '')}</span><input id="invProdQ" type="search" placeholder="Buscar prenda, categoría o talla" value="${esc(S.ui.invQ)}"></label>
-    <div class="seg inv-seg" id="invCatSeg"></div><div class="list" id="invProdList"></div>`;
-    $('#invProdQ').addEventListener('input', e => { S.ui.invQ = e.target.value; renderProdList(); });
-    renderProdList();
-  } else if (t === 'inv-vent') {
-    const k = invStats(), porConf = S.sales.filter(s => saleConf(s) === 'pendiente');
-    v.innerHTML = `<div class="hd"><div><small>Ventas de la tienda · aparte de créditos</small><h1>Ventas</h1></div></div>
-    ${ownerBadge()}<div class="stats"><div class="stat glass tint-ok"><div class="lbl">Ganancia realizada</div><div class="val num">${m0(k.realizada)}</div></div>
-    <div class="stat glass ${k.pendiente > 0 ? 'tint-bad' : ''}"><div class="lbl">Pendiente por cobrar</div><div class="val num">${m0(k.pendiente)}</div></div></div>
-    <div class="stats" style="margin-top:12px"><div class="stat glass ${porConf.length ? 'tint-bad' : ''}"><div class="lbl">Pagos por confirmar</div><div class="val num">${porConf.length}</div></div>
-    <div class="stat glass"><div class="lbl">Total por confirmar</div><div class="val num">${m0(sum(porConf, s => s.total))}</div></div></div>
-    <div class="seg inv-seg" id="confSeg" style="margin-top:12px"></div>
-    <label class="search"><span class="ico">${ico('search').replace(/<\/?span[^>]*>/g, '')}</span><input id="invSaleQ" type="search" placeholder="Buscar factura o cliente" value="${esc(S.ui.saleQ)}"></label>
-    <div class="list" id="invSaleList"></div>`;
-    $('#invSaleQ').addEventListener('input', e => { S.ui.saleQ = e.target.value; renderSaleList(); });
-    renderSaleList();
-  } else {
-    const k = invStats();
-    v.innerHTML = `<div class="hd"><div><small>Egresos de la tienda</small><h1>Gastos</h1></div></div>${ownerBadge()}
-    <div class="hero glass tint-bad"><div class="lbl">Total de gastos</div><div class="big num">${m0(k.gastos)}</div><div class="sub"><span>Este mes ${m0(k.gastosMes)}</span><span>${S.expenses.length} registro${S.expenses.length === 1 ? '' : 's'}</span></div></div>
-    <div class="btns inv-act"><button class="btn pri" data-a="new-exp">${ico('plus')} Nuevo gasto</button></div>
-    <div class="panel glass" style="margin-top:14px"><h4><span>Envío desde EE.UU.</span><em>se reparte por prenda</em></h4>
-      <div class="two"><label class="field"><span>Valor total del envío</span><input id="envTotal" type="number" min="0" step="any" inputmode="decimal" value="${+S.set.envioTotal || 0}"></label>
-      <label class="field"><span>Prendas traídas en el envío</span><input id="envCant" type="number" min="0" step="1" inputmode="numeric" value="${+S.set.envioCant || 0}"></label></div>
-      <p class="hint">Cada prenda nueva sumará <b style="color:var(--gold1)">${m2(envioUnit())}</b> de envío a su costo unitario.</p>
-      <button class="btn sm" data-a="save-envio">${ico('check')} Guardar envío</button></div>
-    <div class="list" style="margin-top:14px">${S.expenses.length ? S.expenses.slice().sort((a, b) => b.fecha.localeCompare(a.fecha)).map(e => `<button class="row glass" data-a="exp" data-id="${e.id}"><div class="avatar">${ico('coin')}</div><div class="mid"><div class="t">${esc(e.descripcion || 'Gasto')}</div><div class="s">${esc(e.categoria || 'Otro')} · ${fmtD(new Date(e.fecha))}</div></div><div class="r"><b class="num" style="color:var(--bad)">-${m0(e.valor)}</b></div></button>`).join('') : empty('coin', 'Aún no hay gastos.<br>Toca + para registrar el primero.')}</div>`;
-  }
-}
-const envioUnit = () => { const n = +S.set.envioCant || 0; return n > 0 ? (+S.set.envioTotal || 0) / n : 0; };
-function invResumenHTML() {
-  const k = invStats(), today = new Date(), dias = ['D', 'L', 'M', 'X', 'J', 'V', 'S'];
-  const wk = Array.from({ length: 7 }, (_, i) => { const d = new Date(today); d.setDate(d.getDate() - (6 - i)); return { d, v: sum(S.sales.filter(s => sameDay(new Date(s.fecha), d)), s => +s.ganancia || 0) }; });
-  const wmax = Math.max(1, ...wk.map(x => x.v)), wsum = sum(wk, x => x.v);
-  const cats = Object.entries(k.categ).sort((a, b) => b[1].v - a[1].v);
-  const ult = S.sales.slice().sort((a, b) => new Date(b.fecha) - new Date(a.fecha)).slice(0, 4);
-  const low = lowProducts(), porConf = S.sales.filter(s => saleConf(s) === 'pendiente');
-  const il = (a, b, cls = '') => `<div class="ln ${cls}"><span>${a}</span><b class="num">${b}</b></div>`;
-  return `<div class="hd"><div><small>Dos apps en una · cobros e inventario separados</small><h1>Inventario</h1></div><button class="icon-btn glass" data-a="owner" aria-label="Acceso dueño">${ico(String(S.set.pin || '').trim() && ownerActive() ? 'shield' : 'lock')}</button></div>
-  ${ownerBadge()}
-  <div class="hero glass tint-acc"><div class="lbl">Valor total de toda la mercancía</div><div class="big num">${m0(k.valorVenta)}</div><div class="bar"><i style="width:${Math.min(100, k.margen).toFixed(1)}%"></i></div><div class="sub"><span>${k.unidades} unidades · ${S.products.length} prendas</span><span>Margen ${k.margen.toFixed(0)}%</span></div></div>
-  <div class="stats"><div class="stat glass tint-ok"><div class="lbl">Ganancia diaria</div><div class="val num">${m0(k.ganHoy)}</div></div><div class="stat glass ${k.pendiente > 0 ? 'tint-bad' : ''}"><div class="lbl">Pendiente por cobrar</div><div class="val num">${m0(k.pendiente)}</div></div></div>
-  <div class="stats" style="margin-top:12px"><div class="stat glass"><div class="lbl">Ventas del mes</div><div class="val num">${m0(k.ventasMes)}</div></div><div class="stat glass"><div class="lbl">Gastos del mes</div><div class="val num" style="color:var(--bad)">${m0(k.gastosMes)}</div></div></div>
-  <div class="kpis">
-    <div class="kpi glass"><div class="lbl">Valor de costo</div><div class="val num">${m0(k.valorCosto)}</div><small>en stock</small></div>
-    <div class="kpi glass"><div class="lbl">Precio final cliente</div><div class="val num">${m0(k.valorVenta)}</div><small>en venta</small></div>
-    <div class="kpi glass"><div class="lbl">Ganancia esperada</div><div class="val num">${m0(k.esperada)}</div><small>si se vende todo</small></div>
-    <div class="kpi glass"><div class="lbl">Ganancia realizada</div><div class="val num">${m0(k.realizada)}</div><small>${S.sales.length} ventas</small></div>
-    <div class="kpi glass"><div class="lbl">Ganancia neta</div><div class="val num" style="${k.neta < 0 ? 'color:var(--bad)' : ''}">${m0(k.neta)}</div><small> menos gastos</small></div>
-    <div class="kpi glass"><div class="lbl">Ventas por cobrar</div><div class="val num">${k.nPend}</div><small>facturas abiertas</small></div>
-    <div class="kpi glass"><div class="lbl">Stock por agotarse</div><div class="val num" style="${low.length ? 'color:var(--warn)' : ''}">${low.length}</div><small>${k.agotados} agotados</small></div>
-    <div class="kpi glass"><div class="lbl">Pagos por confirmar</div><div class="val num" style="${porConf.length ? 'color:var(--warn)' : ''}">${porConf.length}</div><small>${m0(sum(porConf, s => s.total))}</small></div>
-  </div>
-  <div class="btns inv-act"><button class="btn pri" data-a="vender">${ico('cart')} Vender</button><button class="btn" data-a="new-prod">${ico('shirt')} Prenda</button><button class="btn" data-a="new-exp">${ico('coin')} Gasto</button></div>
-  <div class="panel glass"><h4><span>Ganancia · 7 días</span><em class="num">${m0(wsum)}</em></h4>
-    <div class="chart">${wk.map((x, i) => `<div class="col ${x.v ? '' : 'z'} ${i === 6 ? 't' : ''}"><div class="chart-v num">${x.v ? m0(x.v) : ''}</div><i style="height:${x.v ? Math.max(6, x.v / wmax * 62) : 3}px"></i><span>${i === 6 ? 'Hoy' : dias[x.d.getDay()]}</span></div>`).join('')}</div></div>
-  ${low.length ? `<div class="panel glass tint-bad"><h4><span>⚠ Stock por agotarse</span><em>${low.length} prendas</em></h4>${low.map(p => `<div class="prow" data-a="prod" data-id="${p.id}"><div class="pi">${ico('shirt')}</div><div class="pm"><b>${esc(p.nombre)}</b><small>Talla ${esc(p.talla || 'Única')} · aviso ≤ ${stockMin(p) || 0}</small></div><div class="pv" style="color:${isOut(p) ? 'var(--bad)' : 'var(--warn)'}">${p.cantidad} und.${isOut(p) ? ' · Agotado' : ''}</div></div>`).join('')}</div>` : ''}
-  ${porConf.length ? `<div class="panel glass"><h4><span>Pagos por confirmar</span><em>${m0(sum(porConf, s => s.total))}</em></h4>${porConf.slice().sort((a, b) => new Date(b.fecha) - new Date(a.fecha)).map(s => `<div class="prow" data-a="sale" data-id="${s.id}"><div class="pi">${ico('receipt')}</div><div class="pm"><b>${esc(s.factura)}</b><small>${fmtS(new Date(s.fecha))} · ${esc(s.metodo)}${s.cliente ? ' · ' + esc(s.cliente) : ''}${s.comprobante ? ' · ref. ' + esc(s.comprobante) : ''}</small></div><div class="pv g num">${m0(s.total)}</div></div>`).join('')}</div>` : ''}
-  <div class="panel glass"><h4><span>Categorización</span><em>${cats.length} categorías</em></h4>
-    ${cats.length ? cats.map(([name, v]) => `<div class="prow" data-a="inv-cat" data-c="${esc(name)}"><div class="pi">${esc(name[0].toUpperCase())}</div><div class="pm"><b>${esc(name)}</b><small>${v.n} prenda${v.n === 1 ? '' : 's'} · ${v.u} unidades</small></div><div class="pv g num">${m0(v.v)}</div></div>`).join('') : empty('box', 'Sin productos clasificados.')}</div>
-  ${ult.length ? `<div class="panel glass"><h4><span>Últimas ventas</span><em>${S.sales.length} en total</em></h4>${ult.map(s => `<div class="prow" data-a="sale" data-id="${s.id}"><div class="pi">${ico('receipt')}</div><div class="pm"><b>${esc(s.factura)}</b><small>${fmtS(new Date(s.fecha))} · ${esc(s.metodo)} · ${esc(s.cliente || 'Sin cliente')}</small></div><div class="pv num">${m0(s.total)}</div></div>`).join('')}</div>` : ''}
-  <div class="quote"><b>GL</b> Inventario · ventas y stock en un solo lugar</div>`;
-}
-const invProdRow = p => `<button class="row glass" data-a="prod" data-id="${p.id}"><div class="avatar">${ico('shirt')}</div><div class="mid"><div class="t">${esc(p.nombre)}</div><div class="s">${esc(p.categoria || 'General')} · Talla ${esc(p.talla || 'Única')} · ${p.cantidad} und.</div></div><div class="r"><b class="num">${m0(p.precio)}</b><small>costo ${m0(p.costo)}</small><span class="chip ok">+${m0((+p.precio - +p.costo) * (+p.cantidad || 0))}</span>${isOut(p) ? '<span class="chip bad">Agotado</span>' : isLow(p) ? '<span class="chip warn">Stock bajo</span>' : ''}</div></button>`;
-function renderProdList() {
-  const seg = $('#invCatSeg'), list = $('#invProdList'); if (!seg || !list) return;
-  const cats = [...new Set(S.products.map(p => p.categoria || 'General'))].sort();
-  if (S.ui.invCat !== 'todos' && !cats.includes(S.ui.invCat)) S.ui.invCat = 'todos';
-  seg.innerHTML = [['todos', 'Todas'], ...cats.map(c => [c, c])].map(([k, t]) => `<button data-a="inv-cat" data-c="${esc(k)}" class="${S.ui.invCat === k ? 'on' : ''}">${esc(t)}</button>`).join('');
-  const q = S.ui.invQ.trim().toLowerCase();
-  const rows = S.products.filter(p => (S.ui.invCat === 'todos' || (p.categoria || 'General') === S.ui.invCat) && (!q || [p.nombre, p.categoria, p.talla].some(x => String(x || '').toLowerCase().includes(q)))).sort((a, b) => a.nombre.localeCompare(b.nombre));
-  list.innerHTML = rows.length ? rows.map(invProdRow).join('') : empty('shirt', S.products.length ? 'Sin resultados.' : 'Aún no hay indumentaria.<br>Toca + para agregar la primera prenda.');
-}
-const invSaleRow = s => `<button class="row glass" data-a="sale" data-id="${s.id}"><div class="avatar">${ico('receipt')}</div><div class="mid"><div class="t">${esc(s.factura)}</div><div class="s">${fmtS(new Date(s.fecha))} · ${esc(s.metodo)}${s.cliente ? ' · ' + esc(s.cliente) : ''} · ${s.items.reduce((n, i) => n + i.cant, 0)} und.</div></div><div class="r"><b class="num">${m0(s.total)}</b><span class="chip ${saleConf(s) === 'pendiente' ? 'warn' : 'ok'}">${saleConf(s) === 'pendiente' ? 'Por confirmar' : '✓ Confirmada'}</span>${s.estado === 'pendiente' ? `<span class="chip bad">${m0(salePend(s))} por cobrar</span>` : ''}</div></button>`;
-function renderSaleList() {
-  const list = $('#invSaleList'); if (!list) return;
-  const seg = $('#confSeg');
-  if (seg) seg.innerHTML = [['todas', 'Todas'], ['pendiente', 'Por confirmar'], ['confirmado', 'Confirmadas']]
-    .map(([k, t]) => `<button data-a="conf-filter" data-f="${k}" class="${S.ui.confFilter === k ? 'on' : ''}">${t}</button>`).join('');
-  const q = S.ui.saleQ.trim().toLowerCase();
-  const rows = S.sales.filter(s => (S.ui.confFilter === 'todas' || saleConf(s) === S.ui.confFilter) && (!q || [s.factura, s.cliente, s.metodo, ...s.items.map(i => i.nombre)].some(x => String(x || '').toLowerCase().includes(q)))).sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
-  list.innerHTML = rows.length ? rows.map(invSaleRow).join('') : empty('receipt', S.sales.length ? 'Sin resultados.' : 'Aún no hay ventas.<br>Usa Vender para registrar la primera.');
-}
-
-/* ---- prendas ---- */
-function openProductForm(id) {
-  const eu = envioUnit();
-  const base = id ? S.products.find(p => p.id === id) : { categoria: 'Camisas', talla: 'M', cantidad: 1, costoUSA: 0, costo: eu, precio: 0, min: defaultMin() };
-  if (!base) return;
-  const unitario = base.costoUSA != null ? +base.costoUSA : Math.max(0, (+base.costo || 0) - eu);
-  const el = sheet(id ? 'Editar prenda' : 'Nueva prenda', `<form id="pform">
-    <label class="field"><span>Prenda</span><input name="nombre" required autocomplete="off" placeholder="Ej: Camisa Oxford blanca" value="${esc(base.nombre || '')}"></label>
-    <label class="field"><span>Categoría</span><input name="categoria" list="catList" autocomplete="off" value="${esc(base.categoria || '')}"><datalist id="catList">${[...new Set([...CATS, ...S.products.map(p => p.categoria)])].filter(Boolean).map(c => `<option value="${esc(c)}">`).join('')}</datalist></label>
-    <div class="two"><label class="field"><span>Talla</span><input name="talla" list="tallaList" value="${esc(base.talla || 'Única')}"></label>
-    <label class="field"><span>Cantidad</span><input name="cantidad" id="pa" type="number" inputmode="numeric" min="0" step="1" value="${base.cantidad || 0}"></label></div>
-    <label class="field"><span>Avisar cuando queden ≤</span><input name="min" id="pm" type="number" inputmode="numeric" min="0" step="1" value="${base.min != null ? base.min : defaultMin()}"></label>
-    <p class="hint">Al llegar a ese número avisará en el resumen y al hacer una venta. 0 = solo avisar si se agota.</p>
-    <datalist id="tallaList">${TALLAS.map(t => `<option value="${t}">`).join('')}</datalist>
-    <div class="two"><label class="field"><span>Costo unitario de la prenda (en EE.UU.)</span><input name="costo" id="pc" type="number" inputmode="decimal" min="0" step="any" value="${unitario}"></label>
-    <label class="field"><span>Precio final al cliente</span><input name="precio" id="pp" type="number" inputmode="decimal" min="0" step="any" value="${base.precio || 0}"></label></div>
-    <p class="hint">El envío se reparte automáticamente entre las prendas del lote (${m2(eu)} por prenda).</p>
-    <label class="field"><span>Nota (opcional)</span><input name="nota" autocomplete="off" value="${esc(base.nota || '')}"></label>
-    <div class="calc glass"><div><span>Costo final por unidad</span><b class="num" id="pcf">$0.00</b></div><div><span>Ganancia por unidad</span><b class="num" id="pg">$0.00</b></div><div><span>Envío por prenda</span><b class="num" id="pe">$0.00</b></div><div><span>Valor en inventario</span><b class="num" id="pv">$0.00</b></div></div>
-    <button class="btn pri blk" type="submit">${ico('check')} Guardar prenda</button></form>`, { full: true });
-  const f = $('#pform', el), C = $('#pc', el), P = $('#pp', el), A = $('#pa', el);
-  const upd = () => { const cf = (+C.value || 0) + eu; $('#pcf', el).textContent = m2(cf); $('#pe', el).textContent = m2(eu); $('#pg', el).textContent = m2((+P.value || 0) - cf); $('#pv', el).textContent = m2((+A.value || 0) * (+P.value || 0)); };
-  [C, P, A].forEach(x => x.addEventListener('input', upd)); upd();
-  f.addEventListener('submit', async e => {
-    e.preventDefault(); const fd = new FormData(f);
-    const nombre = String(fd.get('nombre') || '').trim(); if (!nombre) return toast('Escribe el nombre de la prenda');
-    const p = { ...base, id: base.id || uid(), nombre, categoria: String(fd.get('categoria') || '').trim() || 'General', talla: String(fd.get('talla') || '').trim() || 'Única', cantidad: Math.max(0, Math.floor(+fd.get('cantidad') || 0)), min: Math.max(0, Math.floor(+fd.get('min') || 0)), costoUSA: +fd.get('costo') || 0, envioUnit: eu, costo: (+fd.get('costo') || 0) + eu, precio: +fd.get('precio') || 0, nota: String(fd.get('nota') || '').trim() };
-    if (p.precio < p.costo) return toast('El precio no puede ser menor al costo');
-    await save('products', p); closeSheet(el); refreshAll(); toast(id ? 'Prenda actualizada' : 'Prenda agregada');
-  });
-}
-function openProduct(id) {
-  const el = sheet('Prenda', () => {
-    const p = S.products.find(x => x.id === id); if (!p) return '';
-    const il = (a, b, cls = '') => `<div class="ln ${cls}"><span>${a}</span><b class="num">${b}</b></div>`;
-    return `<div class="head-c"><div class="avatar lg">${ico('shirt')}</div><div style="flex:1"><h3>${esc(p.nombre)}</h3><p>${esc(p.categoria || 'General')} · Talla ${esc(p.talla || 'Única')}</p></div><span class="chip ${isOut(p) ? 'bad' : isLow(p) ? 'warn' : 'ok'}">${p.cantidad} und.${isOut(p) ? ' · Agotado' : isLow(p) ? ' · Stock bajo' : ''}</span></div>
-    <div class="stmt glass">${il('Costo en EE.UU.', m2(p.costoUSA != null ? p.costoUSA : Math.max(0, +p.costo - envioUnit())))}${il('Envío por prenda', m2(p.envioUnit != null ? p.envioUnit : envioUnit()))}${il('Costo final por unidad', m2(p.costo))}${il('Precio final al cliente', m2(p.precio))}${il('Ganancia por unidad', m2(+p.precio - +p.costo))}${il('Valor en inventario', m2((+p.precio) * (+p.cantidad || 0)))}${il('Ganancia esperada', m2((+p.precio - +p.costo) * (+p.cantidad || 0)))}${il('Aviso de stock', stockMin(p) ? '≤ ' + stockMin(p) + ' und.' : 'Solo si se agota')}${p.nota ? il('Nota', esc(p.nota)) : ''}</div>
-    <div class="btns"><button class="btn pri sm" data-a="edit-prod" data-id="${p.id}">${ico('edit')} Editar</button><button class="btn danger sm" data-a="del-prod" data-id="${p.id}">${ico('trash')} Eliminar</button></div>
-    <h3 class="sec"><span>Reponer stock</span></h3><form class="btns" data-stock="${p.id}"><input class="field" name="q" type="number" min="1" step="1" value="1" style="flex:1;margin:0;border-radius:99px;padding:12px 16px"><button class="btn ok" type="submit">${ico('plus')} Añadir</button></form>`;
-  }, { full: true });
-  el.addEventListener('submit', async e => {
-    const f = e.target.closest('[data-stock]'); if (!f) return;
-    e.preventDefault(); const q = Math.floor(+new FormData(f).get('q') || 0); if (q < 1) return toast('Cantidad inválida');
-    const p = S.products.find(x => x.id === f.dataset.stock); if (!p) return;
-    p.cantidad = (+p.cantidad || 0) + q; await save('products', p); refreshAll(); toast(`${q} unidad${q === 1 ? '' : 'es'} agregada${q === 1 ? '' : 's'}`);
-  });
-}
-
-/* ---- ventas ---- */
-function openSaleForm() {
-  const prods = S.products.filter(p => +p.cantidad > 0);
-  if (!prods.length) return toast('No hay stock disponible para vender');
-  const dflt = () => { const p = prods[0]; return { pid: p.id, talla: p.talla || 'Única', cant: 1, precio: +p.precio || 0, costo: +p.costo || 0 }; };
-  const items = [dflt()];
-  const el = sheet('Vender', `<form id="saleform">
-    <label class="field"><span>Factura</span><span class="inline"><input name="factura" id="sfact" value="${genInvoice()}" required><button type="button" class="btn sm" data-gen>${ico('edit')} Nueva</button></span></label>
-    <div class="two"><label class="field"><span>Fecha y hora</span><input name="fecha" type="datetime-local" required value="${toLocalDT(new Date())}"></label>
-    <label class="field"><span>Cliente (opcional)</span><input name="cliente" autocomplete="off" placeholder="Nombre del cliente"></label></div>
-    <label class="field"><span>Método de pago</span><select name="metodo" id="smet">${['Efectivo', 'Transferencia', 'Nequi', 'Daviplata', 'Addi', 'Crédito', 'Otro'].map(x => `<option>${x}</option>`).join('')}</select></label>
-    <p class="hint" id="credHint" hidden>Queda pendiente por cobrar. Podrás marcarlo pagado en el detalle de la venta.</p>
-    <label class="field"><span>N.º de referencia / comprobante (Nequi, Davivienda, Addi…)</span><input name="comprobante" autocomplete="off" placeholder="Ej: 9988776655"></label>
-    <label class="field"><span>¿Ya confirmaste el pago en tu app?</span><select name="conf" id="sconf"><option value="confirmado">Sí, confirmado</option><option value="pendiente">No, por confirmar</option></select></label>
-    <p class="hint">Confirma solo después de ver el dinero en Nequi, Davivienda o la app que uses.</p>
-    <h3 class="sec"><span>Elementos vendidos</span></h3><div id="saleItems"></div>
-    <datalist id="stallas">${TALLAS.map(t => `<option value="${t}">`).join('')}</datalist>
-    <button type="button" class="btn blk" data-add>${ico('plus')} Añadir elemento</button>
-    <div class="calc glass" style="margin-top:14px"><div><span>Valor total de la venta</span><b class="num" id="stot">$0.00</b></div><div><span>Ganancia</span><b class="num" id="sgan" style="color:var(--ok)">$0.00</b></div></div>
-    <button class="btn pri blk" type="submit" style="margin-top:14px">${ico('check')} Registrar venta</button></form>`, { full: true });
-  const itemHTML = (it, i) => `<div class="sale-item glass" data-si="${i}"><div class="si-top"><b>Elemento ${i + 1}</b><button type="button" class="mini" data-rm="${i}" aria-label="Quitar elemento">${ico('x')}</button></div>
-    <label class="field"><span>Producto</span><select name="pid">${prods.map(p => `<option value="${p.id}" ${p.id === it.pid ? 'selected' : ''}>${esc(p.nombre)} · ${esc(p.talla || 'Única')} · ${p.cantidad} und.</option>`).join('')}</select></label>
-    <div class="two"><label class="field"><span>Talla</span><input name="talla" list="stallas" value="${esc(it.talla)}"></label><label class="field"><span>Cantidad</span><input name="cant" type="number" min="1" step="1" value="${it.cant}"></label></div>
-    <div class="two"><label class="field"><span>Precio final al cliente</span><input name="precio" type="number" min="0" step="any" value="${it.precio}"></label><label class="field"><span>Valor de costo</span><input name="costo" type="number" min="0" step="any" value="${it.costo}"></label></div>
-    <div class="si-sub">Subtotal <b class="num" data-sub>$0.00</b> <span data-ug></span></div></div>`;
-  const readItems = () => $$('[data-si]', el).forEach(row => {
-    const i = +row.dataset.si;
-    items[i] = { pid: $('[name="pid"]', row).value, talla: $('[name="talla"]', row).value, cant: Math.max(1, Math.floor(+$('[name="cant"]', row).value || 1)), precio: +$('[name="precio"]', row).value || 0, costo: +$('[name="costo"]', row).value || 0 };
-  });
-  const totals = () => {
-    let t = 0, g = 0;
-    $$('[data-si]', el).forEach(row => {
-      const c = Math.max(1, Math.floor(+$('[name="cant"]', row).value || 1)), pr = +$('[name="precio"]', row).value || 0, co = +$('[name="costo"]', row).value || 0;
-      $('[data-sub]', row).textContent = m2(c * pr); $('[data-ug]', row).textContent = `· ganancia ${m2(c * (pr - co))}`;
-      t += c * pr; g += c * (pr - co);
-    });
-    $('#stot', el).textContent = m2(t); $('#sgan', el).textContent = m2(g);
-    return { total: t, ganancia: g };
-  };
-  const paint = () => { $('#saleItems', el).innerHTML = items.map(itemHTML).join(''); totals(); };
-  paint();
-  const f = $('#saleform', el);
-  f.addEventListener('input', e => { if (e.target.closest('[data-si]')) totals(); });
-  f.addEventListener('change', e => {
-    if (e.target.id === 'smet') { $('#credHint', el).hidden = e.target.value !== 'Crédito'; $('#sconf', el).value = e.target.value === 'Efectivo' ? 'confirmado' : 'pendiente'; return; }
-    const row = e.target.closest('[data-si]'); if (!row) return;
-    if (e.target.name === 'pid') { const p = prods.find(x => x.id === e.target.value); if (p) { $('[name="talla"]', row).value = p.talla || 'Única'; $('[name="precio"]', row).value = p.precio || 0; $('[name="costo"]', row).value = p.costo || 0; } }
-    totals();
-  });
-  f.addEventListener('click', e => {
-    if (e.target.closest('[data-gen]')) { $('#sfact', el).value = genInvoice(); return; }
-    if (e.target.closest('[data-add]')) { readItems(); items.push(dflt()); paint(); return; }
-    const rm = e.target.closest('[data-rm]'); if (rm) { readItems(); items.splice(+rm.dataset.rm, 1); if (!items.length) items.push(dflt()); paint(); }
-  });
-  f.addEventListener('submit', async e => {
-    e.preventDefault(); readItems(); const t = totals(), fd = new FormData(f);
-    const factura = String(fd.get('factura') || '').trim();
-    if (!factura) return toast('Falta la factura');
-    if (S.sales.some(s => s.factura === factura)) return toast('Esa factura ya existe');
-    const need = {}; items.forEach(it => { need[it.pid] = (need[it.pid] || 0) + it.cant; });
-    for (const [pid, q] of Object.entries(need)) { const p = S.products.find(x => x.id === pid); if (!p || (+p.cantidad || 0) < q) return toast(`Stock insuficiente: ${p ? p.nombre : 'producto'}`); }
-    const metodo = fd.get('metodo'), credito = metodo === 'Crédito';
-    const snap = items.map(it => { const p = prods.find(x => x.id === it.pid); return { productId: it.pid, nombre: p ? p.nombre : '—', categoria: p ? p.categoria : '', talla: it.talla, cant: it.cant, costo: it.costo, precio: it.precio }; });
-    const s = { id: uid(), factura, fecha: new Date(fd.get('fecha')).toISOString(), cliente: String(fd.get('cliente') || '').trim(), metodo, items: snap, total: t.total, costoTotal: t.total - t.ganancia, ganancia: t.ganancia, estado: credito ? 'pendiente' : 'pagado', abonado: credito ? 0 : t.total, conf: fd.get('conf') === 'pendiente' ? 'pendiente' : 'confirmado', comprobante: String(fd.get('comprobante') || '').trim(), confFecha: fd.get('conf') === 'pendiente' ? null : new Date().toISOString(), u: Date.now() };
-    for (const [pid, q] of Object.entries(need)) { const p = S.products.find(x => x.id === pid); p.cantidad = (+p.cantidad || 0) - q; await save('products', p); }
-    const aviso = Object.keys(need).map(pid => S.products.find(x => x.id === pid)).filter(p => p && (isLow(p) || isOut(p)));
-    await save('sales', s); closeSheet(el); refreshAll();
-    toast(aviso.length ? `Venta registrada · ⚠ Stock bajo: ${aviso.map(p => `${p.nombre} (${p.cantidad})`).join(', ')}` : 'Venta registrada');
-    setTimeout(() => openSale(s.id), 350);
-  });
-}
-function openSale(id) {
-  sheet('Factura', () => {
-    const s = S.sales.find(x => x.id === id); if (!s) return '';
-    const d = new Date(s.fecha), pend = salePend(s), il = (a, b, cls = '') => `<div class="ln ${cls}"><span>${a}</span><b class="num">${b}</b></div>`;
-    const lines = s.items.map(it => il(`${esc(it.nombre)} · ${esc(it.talla || 'Única')} × ${it.cant}`, m2(it.cant * it.precio))).join('');
-    return `<div class="head-c"><div class="avatar lg">${ico('receipt')}</div><div style="flex:1;min-width:0"><h3>${esc(s.factura)}</h3><p>${fmtD(d)} ${pad(d.getHours())}:${pad(d.getMinutes())} · ${esc(s.metodo)}${s.cliente ? ' · ' + esc(s.cliente) : ''}</p></div><span class="chip ${s.estado === 'pendiente' ? 'bad' : 'ok'}">${s.estado === 'pendiente' ? 'Por cobrar' : 'Pagada'}</span><span class="chip ${saleConf(s) === 'pendiente' ? 'warn' : 'ok'}">${saleConf(s) === 'pendiente' ? 'Por confirmar' : '✓ Confirmada'}</span></div>
-    <div class="stmt glass">${lines}<div class="sep"></div>${il('Elementos vendidos', s.items.reduce((n, i) => n + i.cant, 0))}${il('Valor de costo', m2(s.costoTotal))}${il('Valor para el cliente', m2(s.total))}${il('Ganancia', m2(s.ganancia), 'big')}${s.estado === 'pendiente' ? il('Abonado', m2(s.abonado || 0)) + il('Pendiente por cobrar', m2(pend), 'big') : ''}<div class="sep"></div>${il('Confirmación del pago', saleConf(s) === 'confirmado' ? '✓ Confirmada' + (s.confFecha ? ' · ' + fmtS(new Date(s.confFecha)) : '') : 'Por confirmar')}${il('Comprobante / referencia', esc(s.comprobante || '—'))}</div>
-    ${saleConf(s) === 'pendiente' ? `<button class="btn ok blk" data-a="confirm-sale" data-id="${s.id}">${ico('shield')} Confirmar pago recibido</button>` : ''}
-    ${pend > 0.5 ? `<button class="btn" data-a="pay-sale" data-id="${s.id}" style="margin-top:10px">${ico('check')} Marcar pagado ${m0(pend)}</button>` : ''}
-    <div class="btns" style="margin-top:10px"><button class="btn" data-a="share-sale" data-id="${s.id}">${ico('share')} Compartir factura</button><button class="btn danger" data-a="del-sale" data-id="${s.id}">${ico('trash')} Eliminar</button></div>`;
-  }, { full: true });
-}
-async function markSalePaid(id) {
-  ownerGate(async () => {
-    const s = S.sales.find(x => x.id === id); if (!s) return;
-    s.abonado = s.total; s.estado = 'pagado'; await save('sales', s); refreshAll(); toast('Venta marcada como pagada');
-  });
-}
-function confirmSale(id) {
-  ownerGate(() => {
-    const s = S.sales.find(x => x.id === id); if (!s) return;
-    const finish = async comp => {
-      s.conf = 'confirmado'; s.confFecha = new Date().toISOString(); s.comprobante = comp;
-      await save('sales', s); refreshAll(); toast('Pago confirmado');
-    };
-    if (String(s.comprobante || '').trim()) return finish(s.comprobante);
-    const el = sheet('Confirmar pago', `<form id="cfm"><p class="hint">Revisa el dinero en Nequi, Davivienda o la app que uses y escribe el número de referencia/comprobante.</p>
-      <label class="field"><span>Comprobante / referencia</span><input name="comprobante" autocomplete="off" required placeholder="Ej: 9988776655"></label>
-      <button class="btn ok blk" type="submit">${ico('shield')} Confirmar pago</button></form>`);
-    $('#cfm', el).addEventListener('submit', async e => {
-      e.preventDefault(); const comp = String(new FormData(e.target).get('comprobante') || '').trim();
-      if (!comp) return toast('Escribe el comprobante');
-      closeSheet(el); await finish(comp);
-    });
-  });
-}
-async function deleteSale(id) {
-  ownerGate(async () => {
-    if (!await ask('¿Eliminar la venta? El stock de los elementos vendidos volverá al inventario.', 'Eliminar venta')) return;
-    const s = S.sales.find(x => x.id === id); if (!s) return;
-    for (const it of s.items) { const p = S.products.find(x => x.id === it.productId); if (p) { p.cantidad = (+p.cantidad || 0) + it.cant; await save('products', p); } }
-    await remove('sales', id); $$('.sheet-wrap').forEach(closeSheet); refreshAll(); toast('Venta eliminada y stock restaurado');
-  });
-}
-async function shareSale(id) {
-  const s = S.sales.find(x => x.id === id); if (!s) return;
-  const txt = [`${S.set.negocio || 'GL Money'}`, `Factura: ${s.factura}`, `Fecha: ${fmtD(new Date(s.fecha))}`, s.cliente ? `Cliente: ${s.cliente}` : '', ...s.items.map(i => `${i.cant}× ${i.nombre} (${i.talla}) — ${m2(i.cant * i.precio)}`), `Total: ${m2(s.total)}`, `Método: ${s.metodo}`, s.comprobante ? `Comprobante: ${s.comprobante}` : '', s.estado === 'pendiente' ? `Pendiente: ${m2(salePend(s))}` : 'Pagada', `Pago: ${saleConf(s) === 'confirmado' ? 'Confirmado' : 'Por confirmar'}`].filter(Boolean).join('\n');
-  if (navigator.share) { try { await navigator.share({ title: 'Factura ' + s.factura, text: txt }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
-  try { await navigator.clipboard.writeText(txt); toast('Factura copiada'); } catch { toast('No se pudo compartir'); }
-}
-
-/* ---- gastos ---- */
-function openExpenseForm(id) {
-  const base = id ? S.expenses.find(e => e.id === id) : { categoria: 'Compra de mercancía', fecha: toISO(new Date()) };
-  if (!base) return;
-  const el = sheet(id ? 'Editar gasto' : 'Nuevo gasto', `<form id="eform">
-    <label class="field"><span>Descripción</span><input name="descripcion" required autocomplete="off" placeholder="Ej: Arriendo del local" value="${esc(base.descripcion || '')}"></label>
-    <div class="two"><label class="field"><span>Categoría</span><select name="categoria">${['Compra de mercancía', 'Envío', 'Publicidad', 'Arriendo', 'Transporte', 'Servicios', 'Otro'].map(c => `<option ${c === base.categoria ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
-    <label class="field"><span>Valor</span><input name="valor" type="number" inputmode="decimal" min="0" step="any" required value="${base.valor || ''}"></label></div>
-    <label class="field"><span>Fecha</span><input name="fecha" type="date" required value="${base.fecha}"></label>
-    <button class="btn pri blk" type="submit">${ico('check')} Guardar gasto</button></form>`, { full: true });
-  $('#eform', el).addEventListener('submit', async e => {
-    e.preventDefault(); const fd = new FormData(e.target);
-    const ex = { ...base, id: base.id || uid(), descripcion: String(fd.get('descripcion')).trim(), categoria: fd.get('categoria'), valor: +fd.get('valor') || 0, fecha: fd.get('fecha'), u: Date.now() };
-    if (!ex.descripcion || !(ex.valor > 0)) return toast('Revisa descripción y valor');
-    await save('expenses', ex); closeSheet(el); refreshAll(); toast(id ? 'Gasto actualizado' : 'Gasto registrado');
-  });
-}
-function openExpense(id) {
-  ownerGate(() => {
-    const e = S.expenses.find(x => x.id === id); if (!e) return;
-    sheet('Gasto', () => {
-      const g = S.expenses.find(x => x.id === id); if (!g) return '';
-      return `<div class="head-c"><div class="avatar lg">${ico('coin')}</div><div style="flex:1"><h3>${esc(g.descripcion)}</h3><p>${esc(g.categoria)} · ${fmtD(new Date(g.fecha))}</p></div></div>
-      <div class="stmt glass"><div class="ln"><span>Valor</span><b class="num" style="color:var(--bad)">${m2(g.valor)}</b></div></div>
-      <div class="btns"><button class="btn pri" data-a="edit-exp" data-id="${g.id}">${ico('edit')} Editar</button><button class="btn danger" data-a="del-exp" data-id="${g.id}">${ico('trash')} Eliminar</button></div>`;
-    }, { full: true });
   });
 }
 
@@ -1192,19 +889,16 @@ function openVerify() {
 /* ============ ajustes / respaldo ============ */
 function openSettings() {
   const el = sheet('Ajustes', `<form id="sf"><label class="field"><span>Nombre del negocio (aparece en recibos)</span><input name="negocio" value="${esc(S.set.negocio)}"></label><label class="field"><span>Teléfono para comprobantes</span><input name="tel" type="tel" value="${esc(S.set.tel)}"></label>
-  <label class="field"><span>PIN de dueño (protege Vender y cambios de inventario)</span><input name="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="Sin PIN = acceso libre" value="${esc(S.set.pin || '')}"></label>
-  <p class="hint">Si dejas el PIN vacío, cualquier persona que tenga la app podrá vender y modificar el inventario.</p>
-  <label class="field"><span>Avisar stock bajo cuando queden ≤</span><input name="stockMin" type="number" inputmode="numeric" min="0" step="1" value="${defaultMin()}"></label>
-  <p class="hint">Aviso por defecto para las prendas nuevas (0 = solo avisar cuando se agoten). Puedes ajustarlo por prenda.</p><button class="btn pri blk" type="submit">${ico('check')} Guardar</button></form>
+  <button class="btn pri blk" type="submit">${ico('check')} Guardar</button></form>
   <h3 class="sec"><span>Cuenta y nube</span></h3>${accountHTML()}
   <h3 class="sec"><span>Respaldo</span></h3><p class="hint">Exporta un respaldo de vez en cuando, además de la nube (incluye fotos).</p>
   <div class="btns"><button class="btn" data-k="exp">${ico('dl')} Exportar</button><label class="btn">${ico('share')} Importar<input type="file" accept="application/json" hidden data-k="imp"></label></div>
   <div class="btns" style="margin-top:10px"><button class="btn danger" data-k="wipe">${ico('trash')} Borrar todos los datos</button></div>`);
-  $('#sf', el).addEventListener('submit', async e => { e.preventDefault(); const f = new FormData(e.target); S.set.negocio = String(f.get('negocio')).trim() || 'GL Money'; S.set.tel = String(f.get('tel')).trim(); S.set.pin = String(f.get('pin') || '').trim(); S.set.stockMin = Math.max(0, Math.floor(+f.get('stockMin') || 0)); S.set.u = Date.now(); await saveMeta(); queue('meta', 'settings', false, S.set.u); if (!S.set.pin) S.ui.ownerUntil = 0; closeSheet(el); refreshAll(); toast('Guardado'); });
+  $('#sf', el).addEventListener('submit', async e => { e.preventDefault(); const f = new FormData(e.target); S.set.negocio = String(f.get('negocio')).trim() || 'GL Money'; S.set.tel = String(f.get('tel')).trim(); S.set.u = Date.now(); await saveMeta(); queue('meta', 'settings', false, S.set.u); closeSheet(el); refreshAll(); toast('Guardado'); });
   el.addEventListener('click', async e => {
     const b = e.target.closest('button[data-k]'); if (!b) return;
     if (b.dataset.k === 'exp') {
-      const data = JSON.stringify({ app: 'cobroEmpire', v: 2, at: new Date().toISOString(), clients: S.clients, loans: S.loans, payments: S.payments, notes: S.notes, places: S.places, products: S.products, sales: S.sales, expenses: S.expenses, set: S.set, ruta: S.ruta });
+      const data = JSON.stringify({ app: 'cobroEmpire', v: 3, at: new Date().toISOString(), clients: S.clients, loans: S.loans, payments: S.payments, notes: S.notes, places: S.places, set: S.set, ruta: S.ruta });
       const name = `cobroEmpire-respaldo-${toISO(new Date())}.json`, file = new File([data], name, { type: 'application/json' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch { return; } }
       const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; a.click();
@@ -1212,10 +906,10 @@ function openSettings() {
     if (b.dataset.k === 'syncnow') { closeSheet(el); syncNow(true); return; }
     if (b.dataset.k === 'login') { closeSheet(el); openAuth(); return; }
     if (b.dataset.k === 'logout') { if (await ask('Se cerrará la sesión en este teléfono. Los datos locales se conservan y tendrás que volver a entrar.', 'Cerrar sesión')) { signOut(); closeSheet(el); refreshAll(); openAuth(); toast('Sesión cerrada'); } return; }
-    if (b.dataset.k === 'wipe' && await ask('Se borrarán TODOS los clientes, créditos, pagos, notas, puntos, inventario, ventas y gastos' + (session() ? ', también en la nube' : '') + '. No se puede deshacer.', 'Borrar todo')) {
+    if (b.dataset.k === 'wipe' && await ask('Se borrarán TODOS los clientes, créditos, pagos, notas y puntos' + (session() ? ', también en la nube' : '') + '. No se puede deshacer.', 'Borrar todo')) {
       for (const st of SYNC_STORES) for (const o of S[st]) queue(st, o.id, true, Date.now());
       for (const s of SYNC_STORES) await dbClear(s).catch(() => { });
-      Object.assign(S, { clients: [], loans: [], payments: [], notes: [], places: [], products: [], sales: [], expenses: [], ruta: [] }); await saveMeta(); closeSheet(el); refreshAll(); toast('Datos borrados'); syncNow();
+      Object.assign(S, { clients: [], loans: [], payments: [], notes: [], places: [], ruta: [] }); await saveMeta(); closeSheet(el); refreshAll(); toast('Datos borrados'); syncNow();
     }
   });
   $('[data-k="imp"]', el).addEventListener('change', async e => {
@@ -1224,7 +918,7 @@ function openSettings() {
       const d = JSON.parse(await f.text()); if (d.app !== 'cobroEmpire') throw 0;
       if (!await ask('Esto reemplazará los datos actuales por el respaldo.', 'Importar')) return;
       for (const s of SYNC_STORES) { await dbClear(s).catch(() => { }); S[s] = d[s] || []; for (const o of S[s]) { o.u = Date.now(); await dbPut(s, o); queue(s, o.id, false, o.u); } }
-      S.set = { negocio: 'GL Money', tel: '', pin: '', stockMin: 3, envioTotal: 0, envioCant: 0, ...(d.set || {}) }; S.ruta = d.ruta || []; S.ui.ownerUntil = 0; await saveMeta(); closeSheet(el); refreshAll(); toast('Respaldo importado');
+      S.set = { negocio: 'GL Money', tel: '', ...(d.set || {}) }; S.ruta = d.ruta || []; await saveMeta(); closeSheet(el); refreshAll(); toast('Respaldo importado');
     } catch { toast('Archivo no válido'); }
   });
 }
@@ -1233,28 +927,13 @@ function openSettings() {
 function refreshAll() {
   renderHome(); renderLoans(); renderNotes(); refreshMap();
   if (S.ui.tab === 'metrics') renderMetrics();
-  if (isInvTab(S.ui.tab)) renderInv();
   $$('.sheet-wrap[data-live]:not(.closing)').forEach(e => e._r && e._r());
-}
-const DOCK_COBROS = [['home', 'home', 'Inicio'], ['loans', 'wallet', 'Créditos'], ['map', 'map', 'Mapa'], ['notes', 'note', 'Notas'], ['metrics', 'chart', 'Métricas']];
-const DOCK_INV = [['inv-res', 'box', 'Resumen'], ['inv-prod', 'shirt', 'Productos'], ['inv-vent', 'cart', 'Ventas'], ['inv-gast', 'coin', 'Gastos'], ['metrics', 'chart', 'Métricas']];
-function renderDock() {
-  const defs = S.ui.mode === 'inv' ? DOCK_INV : DOCK_COBROS;
-  $$('#dockPill button[data-t]').forEach((b, i) => {
-    const [t, ic, label] = defs[i];
-    b.dataset.t = t; b.innerHTML = `<span class="ico" data-i="${ic}"></span><b>${label}</b>`;
-  });
-  $('#modeBtn').innerHTML = `<span class="ico" data-i="${S.ui.mode === 'inv' ? 'wallet' : 'box'}"></span><b>${S.ui.mode === 'inv' ? 'Cobros' : 'Inventario'}</b>`;
-  $$('[data-i]').forEach(e => { e.innerHTML = `<svg viewBox="0 0 24 24">${IC[e.dataset.i] || ''}</svg>`; });
 }
 function setTab(t) {
   if (!t) return;
-  S.ui.mode = isInvTab(t) ? 'inv' : 'cobros';
-  S.ui.tab = t; if (isInvTab(t)) S.ui.invTab = t;
-  renderDock();
-  $$('.view').forEach(v => v.classList.toggle('on', v.id === (isInvTab(t) ? 'v-inv' : 'v-' + t)));
+  S.ui.tab = t;
+  $$('.view').forEach(v => v.classList.toggle('on', v.id === 'v-' + t));
   $$('#dockPill button[data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === t));
-  if (isInvTab(t)) renderInv();
   if (t === 'metrics') renderMetrics();
   if (t === 'map') { initMap(); setTimeout(() => { if (map && gm) gm.event.trigger(map, 'resize'); }, 60); }
   window.scrollTo(0, 0);
@@ -1264,31 +943,8 @@ const A = {
   close: (d, e) => closeSheet(e.target.closest('.sheet-wrap')),
   fab: () => {
     const t = S.ui.tab;
-    if (isInvTab(t)) {
-      if (t === 'inv-prod') return ownerGate(() => openProductForm());
-      if (t === 'inv-gast') return ownerGate(() => openExpenseForm());
-      return ownerGate(() => openSaleForm());
-    }
     if (t === 'notes') openNoteForm(); else if (t === 'map') openPlaceForm(); else openLoanForm();
   },
-  mode: () => setTab(S.ui.mode === 'inv' ? 'home' : 'inv-res'),
-  'open-inv': () => setTab('inv-res'),
-  owner: () => {
-    if (!String(S.set.pin || '').trim()) return toast('Configura un PIN en Ajustes para proteger las ventas');
-    if (ownerActive()) { S.ui.ownerUntil = 0; renderInv(); return toast('Modo dueño bloqueado'); }
-    ownerGate(() => { renderInv(); toast('Modo dueño activo'); });
-  },
-  vender: () => ownerGate(() => openSaleForm()),
-  'new-prod': () => ownerGate(() => openProductForm()),
-  'new-exp': () => ownerGate(() => openExpenseForm()),
-  prod: d => openProduct(d.id), sale: d => openSale(d.id), exp: d => openExpense(d.id),
-  'edit-prod': d => ownerGate(() => openProductForm(d.id)),
-  'del-prod': async d => ownerGate(async () => { if (await ask('¿Eliminar esta prenda del inventario?')) { await remove('products', d.id); $$('.sheet-wrap').forEach(closeSheet); refreshAll(); toast('Prenda eliminada'); } }),
-  'edit-exp': d => ownerGate(() => openExpenseForm(d.id)),
-  'del-exp': async d => ownerGate(async () => { if (await ask('¿Eliminar este gasto?')) { await remove('expenses', d.id); $$('.sheet-wrap').forEach(closeSheet); refreshAll(); toast('Gasto eliminado'); } }),
-  'pay-sale': d => markSalePaid(d.id), 'confirm-sale': d => confirmSale(d.id), 'del-sale': d => deleteSale(d.id), 'share-sale': d => shareSale(d.id),
-  'conf-filter': d => { S.ui.confFilter = d.f; renderSaleList(); },
-  'inv-cat': d => { S.ui.invCat = d.c || 'todos'; S.ui.invQ = ''; setTab('inv-prod'); },
   loan: d => openLoan(d.id), client: d => openClient(d.id),
   pay: d => openPayForm(d.id), receipt: d => openReceipt(d.id, d.p),
   'edit-loan': d => openLoanForm(d.id), 'edit-client': d => openClientForm(d.id),
@@ -1301,12 +957,6 @@ const A = {
   'del-place': async d => { if (await ask('¿Eliminar este punto?')) { await remove('places', d.id); S.ruta = S.ruta.filter(k => k !== 'p:' + d.id); saveMeta(); $$('.sheet-wrap').forEach(closeSheet); refreshAll(); } },
   filter: d => { S.ui.filter = d.f; renderLoanList(); },
   'metric-period': d => { S.ui.metricPeriod = d.p; renderMetrics(); },
-  'save-envio': () => ownerGate(async () => {
-    const t = Math.max(0, +($('#envTotal')?.value) || 0), c = Math.max(0, Math.floor(+($('#envCant')?.value) || 0));
-    S.set.envioTotal = t; S.set.envioCant = c; S.set.u = Date.now();
-    await saveMeta(); queue('meta', 'settings', false, S.set.u);
-    renderInv(); toast(`Envío guardado · ${m2(c ? t / c : 0)} por prenda`);
-  }),
   settings: openSettings, verify: openVerify,
   img: d => { const lb = document.createElement('div'); lb.className = 'lightbox'; lb.innerHTML = `<img src="${d.src}" alt="">`; lb.onclick = () => lb.remove(); document.body.append(lb); },
   me: async () => { try { const p = await getPos(); setMe(p); if (map && gm) { map.setCenter(gmPos(p)); map.setZoom(16); } } catch { toast('No se pudo obtener el GPS'); } },
@@ -1363,7 +1013,7 @@ async function queue(store, id, del, u) {
 const syncLabel = () => { const n = Object.keys(S.sync.outbox).length, st = S.sync.state; const t = st === 'nosession' ? 'sin sesión' : st === 'syncing' ? 'sincronizando…' : st === 'offline' ? 'sin conexión' : st === 'error' ? 'error de nube' : n ? n + ' pendiente' + (n > 1 ? 's' : '') : 'en la nube ✓'; return ` · <span style="opacity:.9">${t}</span>`; };
 const getLocal = (st, id) => st === 'meta' ? (id === 'settings' ? S.set : null) : S[st].find(x => x.id === id);
 async function putLocal(st, id, data, u) {
-  if (st === 'meta') { S.set = { negocio: 'GL Money', tel: '', pin: '', stockMin: 3, envioTotal: 0, envioCant: 0, ...data, id: 'settings', u }; await dbPut('meta', S.set); return; }
+  if (st === 'meta') { S.set = { negocio: 'GL Money', tel: '', ...data, id: 'settings', u }; await dbPut('meta', S.set); return; }
   data.u = u; const a = S[st], i = a.findIndex(x => x.id === id); if (i >= 0) a[i] = data; else a.push(data); await dbPut(st, data);
 }
 async function delLocal(st, id) { if (st === 'meta') return; S[st] = S[st].filter(x => x.id !== id); await dbDel(st, id); }
@@ -1478,12 +1128,12 @@ async function boot() {
   try { db = await openDB(); } catch (e) { console.warn(e); toast('Sin almacenamiento persistente'); }
   try {
     for (const s of SYNC_STORES) S[s] = await dbAll(s) || [];
-    for (const m of await dbAll('meta') || []) { if (m.id === 'settings') S.set = { negocio: 'GL Money', tel: '', pin: '', stockMin: 3, envioTotal: 0, envioCant: 0, ...m }; if (m.id === 'ruta') S.ruta = m.keys || []; if (m.id === 'sync') S.sync = { ...S.sync, outbox: m.outbox || {}, last: m.last || null }; }
+    for (const m of await dbAll('meta') || []) { if (m.id === 'settings') S.set = { negocio: 'GL Money', tel: '', ...m }; if (m.id === 'ruta') S.ruta = m.keys || []; if (m.id === 'sync') S.sync = { ...S.sync, outbox: m.outbox || {}, last: m.last || null }; }
   } catch (e) { console.error(e); }
   for (const p of S.payments.filter(p => !p.recibo)) { p.recibo = genReceiptId(new Date(p.fecha)); p.u = Date.now(); await dbPut('payments', p).catch(() => { }); queue('payments', p.id, false, p.u); }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
   S.sync.state = session() ? 'idle' : 'nosession';
-  renderHome(); renderLoans(); renderNotes(); renderMetrics(); renderInv(); renderDock();
+  renderHome(); renderLoans(); renderNotes(); renderMetrics();
   if (!session()) openAuth(); else syncNow();
   addEventListener('online', () => syncNow());
   document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
