@@ -16,16 +16,6 @@
   --b1:#2b6cff; --b2:#8b5cf6; --b3:#06b6d4;
   --sat:env(safe-area-inset-top); --sab:env(safe-area-inset-bottom);
 }
-@media (prefers-color-scheme: light){
-  :root{
-    --bg:#e9eefc;
-    --txt:#0b1020; --txt2:rgba(14,20,45,.66); --txt3:rgba(14,20,45,.42);
-    --g1:rgba(255,255,255,.7); --g2:rgba(255,255,255,.34);
-    --gb:rgba(255,255,255,.85); --gs:rgba(255,255,255,1);
-    --shadow:0 12px 32px rgba(40,60,120,.18);
-    --field:rgba(20,30,70,.06);
-  }
-}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);
   font-family:'Oswald',-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Inter","Segoe UI",system-ui,sans-serif;
@@ -41,7 +31,6 @@ button{border:0;background:none;cursor:pointer;padding:0}
 .aurora i:nth-child(1){width:68vw;height:68vw;left:-18vw;top:-10vh;background:var(--b1);animation:fl1 22s ease-in-out infinite alternate}
 .aurora i:nth-child(2){width:62vw;height:62vw;right:-22vw;top:26vh;background:var(--b2);animation:fl2 26s ease-in-out infinite alternate}
 .aurora i:nth-child(3){width:70vw;height:70vw;left:-10vw;bottom:-22vh;background:var(--b3);opacity:.55;animation:fl3 30s ease-in-out infinite alternate}
-@media (prefers-color-scheme: light){.aurora i{opacity:.5}.aurora i:nth-child(3){opacity:.4}}
 @keyframes fl1{to{transform:translate(18vw,14vh) scale(1.15)}}
 @keyframes fl2{to{transform:translate(-20vw,-16vh) scale(.9)}}
 @keyframes fl3{to{transform:translate(22vw,-12vh) scale(1.1)}}
@@ -88,7 +77,6 @@ h3.sec{margin:26px 6px 10px;font-size:13px;letter-spacing:.8px;text-transform:up
 .dock-pill button b{font-size:10.5px;font-weight:600}
 .dock-pill button .ico svg{width:23px;height:23px}
 .dock-pill button.on{color:var(--accent);background:linear-gradient(145deg,rgba(255,255,255,.26),rgba(255,255,255,.08));box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 14px rgba(0,0,0,.2)}
-@media (prefers-color-scheme: light){.dock-pill button.on{color:#0a6cff}}
 .fab{width:62px;height:62px;border-radius:50%;display:grid;place-items:center;flex:none;color:#fff;
   background:linear-gradient(145deg,rgba(90,200,250,.85),rgba(124,92,255,.8))}
 .fab .ico svg{width:28px;height:28px;stroke-width:2.2}
@@ -176,9 +164,7 @@ h3.sec{margin:26px 6px 10px;font-size:13px;letter-spacing:.8px;text-transform:up
 .sheet-wrap{position:fixed;inset:0;pointer-events:auto;display:flex;align-items:flex-end;justify-content:center}
 .scrim{position:absolute;inset:0;background:rgba(2,4,12,.5);opacity:0;transition:.3s;-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px)}
 .sheet{width:100%;max-width:560px;max-height:92vh;display:flex;flex-direction:column;border-radius:34px 34px 0 0;transform:translateY(105%);transition:transform .42s cubic-bezier(.2,.9,.25,1);
-  background:linear-gradient(160deg,rgba(255,255,255,.2),rgba(255,255,255,.07));-webkit-backdrop-filter:blur(40px) saturate(200%);backdrop-filter:blur(40px) saturate(200%);padding-bottom:var(--sab)}
-@media (prefers-color-scheme: dark){.sheet{background:linear-gradient(160deg,rgba(40,48,80,.62),rgba(14,18,36,.7))}}
-@media (prefers-color-scheme: light){.sheet{background:linear-gradient(160deg,rgba(255,255,255,.82),rgba(240,244,255,.78))}}
+  background:linear-gradient(160deg,rgba(32,26,12,.88),rgba(12,10,5,.94));-webkit-backdrop-filter:blur(40px) saturate(180%);backdrop-filter:blur(40px) saturate(180%);padding-bottom:var(--sab)}
 .sheet-wrap.open .scrim{opacity:1}
 .sheet-wrap.open .sheet{transform:none}
 .sheet-wrap.closing .sheet{transform:translateY(105%)}
@@ -293,7 +279,8 @@ h3.sec{margin:26px 6px 10px;font-size:13px;letter-spacing:.8px;text-transform:up
 .auth-card .link{display:block;margin:14px auto 0;color:var(--txt2);font-size:13.5px;font-weight:600;text-decoration:underline}
 
 /* ===== GL Money · negro + oro (fuerza oscuro siempre) ===== */
-:root,:root:root{
+:root{
+  color-scheme:dark;
   --bg:#050505;
   --txt:#f7f0dc; --txt2:rgba(240,228,196,.7); --txt3:rgba(240,228,196,.42);
   --g1:rgba(255,214,120,.1); --g2:rgba(255,255,255,.025);
@@ -304,11 +291,6 @@ h3.sec{margin:26px 6px 10px;font-size:13px;letter-spacing:.8px;text-transform:up
   --field:rgba(255,255,255,.06);
   --b1:#7a5a0f; --b2:#2a1d04; --b3:#9a7418;
 }
-@media (prefers-color-scheme: light){:root,:root:root{
-  --bg:#050505; --txt:#f7f0dc; --txt2:rgba(240,228,196,.7); --txt3:rgba(240,228,196,.42);
-  --g1:rgba(255,214,120,.1); --g2:rgba(255,255,255,.025); --gb:rgba(212,175,55,.3); --gs:rgba(255,230,160,.38);
-  --shadow:0 14px 38px rgba(0,0,0,.7); --field:rgba(255,255,255,.06);}
-  .dock-pill button.on{color:var(--accent)}}
 .aurora i{opacity:.34!important}.aurora i:nth-child(3){opacity:.24!important}
 .aurora::after{content:"";position:absolute;inset:0;background:radial-gradient(120% 80% at 50% 0%,transparent 30%,rgba(0,0,0,.65))}
 .glass::after{background:radial-gradient(120% 70% at 12% -10%,rgba(255,225,150,.16),transparent 55%)}

@@ -640,51 +640,48 @@ function openClient(id) {
 
 /* ---- crédito (form) ---- */
 function openLoanForm(id, presetClient) {
-  const base = id ? loan(id) : { fecha: toISO(new Date()), frecuencia: 'Semanal', nCuotas: 4 };
+  const base = id ? loan(id) : { fecha: toISO(new Date()), frecuencia: 'Mensual', nCuotas: null, tasa: 10 };
   const abierto0 = isOpen(base);
   const cid = base.clientId || presetClient || '';
   const st = {}, cs = {};
   const d = new Date(), code = () => `${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join('')}`;
-  const pct0 = base.tasa != null ? +base.tasa : base.prestado ? ((base.total - base.prestado) / base.prestado * 100).toFixed(2) : '20';
+  const pct0 = base.tasa != null ? +base.tasa : base.prestado ? ((base.total - base.prestado) / base.prestado * 100).toFixed(2) : '10';
   const el = sheet(id ? 'Editar crédito' : 'Nuevo crédito', `<form id="lf">
     <label class="field"><span>Cliente</span><select name="cid" id="cid">${id ? '' : '<option value="__new">➕ Nuevo cliente…</option>'}${S.clients.slice().sort((a, b) => a.nombre.localeCompare(b.nombre)).map(c => `<option value="${c.id}" ${c.id === cid ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></label>
     <div id="newCl" ${cid || id ? 'hidden' : ''}>${clientFields({})}</div>
-    <label class="field"><span>Modalidad</span><select name="mod" id="lmod"><option value="cuotas" ${!abierto0 ? 'selected' : ''}>Cuotas fijas</option><option value="interes" ${abierto0 ? 'selected' : ''}>Solo interés · sin fecha de cierre</option></select></label>
-    <p class="hint" id="modHint">${abierto0 ? 'El cliente paga el interés cada periodo y el capital cuando pueda. No hay fecha de cierre.' : 'El crédito se divide en cuotas iguales hasta saldarlo.'}</p>
     <div class="two"><label class="field"><span>Monto prestado</span><input name="prestado" id="lp" type="number" inputmode="decimal" step="any" min="1" required value="${base.prestado || ''}"></label>
-    <label class="field"><span id="lblInt">${abierto0 ? 'Interés % por periodo' : 'Interés %'}</span><input id="li" type="number" inputmode="decimal" step="any" min="0" value="${pct0}"></label></div>
-    <label class="field" id="rowTotal" ${abierto0 ? 'hidden' : ''}><span>Total a pagar (prestado + intereses)</span><input name="total" id="lt" type="number" inputmode="decimal" step="any" min="1" ${abierto0 ? '' : 'required'} value="${base.total || ''}"></label>
-    <div class="two"><label class="field" id="rowN" ${abierto0 ? 'hidden' : ''}><span>N.º de cuotas</span><input name="n" id="ln" type="number" inputmode="numeric" min="1" step="1" ${abierto0 ? '' : 'required'} value="${base.nCuotas || 4}"></label>
+    <label class="field"><span id="lblInt">${abierto0 ? 'Interés % mensual' : 'Interés %'}</span><input id="li" type="number" inputmode="decimal" step="any" min="0" value="${pct0}"></label></div>
+    <div class="two"><label class="field"><span>N.º de cuotas · opcional</span><input name="n" id="ln" type="number" inputmode="numeric" min="1" step="1" placeholder="Vacío = abierto" value="${base.nCuotas ?? ''}"></label>
     <label class="field"><span>Frecuencia</span><select name="frec" id="lfrec">${['Diario', 'Semanal', 'Quincenal', 'Mensual'].map(x => `<option ${x === base.frecuencia ? 'selected' : ''}>${x}</option>`).join('')}</select></label></div>
+    <p class="hint" id="modHint">Déjalo vacío para un crédito <b>sin fecha de cierre</b>: el cliente paga solo el interés cada periodo y el capital cuando pueda.</p>
+    <label class="field" id="rowTotal" ${abierto0 ? 'hidden' : ''}><span>Total a pagar (prestado + intereses)</span><input name="total" id="lt" type="number" inputmode="decimal" step="any" min="1" ${abierto0 ? '' : 'required'} value="${base.total || ''}"></label>
     <label class="field"><span>Fecha del crédito</span><input name="fecha" type="date" required value="${base.fecha}"></label>
-    <div class="calc glass"><div><span id="lblCq">${abierto0 ? 'Interés por periodo' : 'Valor cuota'}</span><b class="num" id="cq">$0.00</b></div><div id="ciBox" ${abierto0 ? 'style="display:none"' : ''}><span>Intereses</span><b class="num" id="ci">$0.00</b></div></div>
+    <div class="calc glass"><div><span id="lblCq">${abierto0 ? 'Interés por periodo' : 'Valor cuota'}</span><b class="num" id="cq">$0.00</b></div><div id="ciBox" ${abierto0 ? 'hidden' : ''}><span>Intereses</span><b class="num" id="ci">$0.00</b></div></div>
     <button class="btn pri blk" type="submit">${ico('check')} Guardar crédito</button></form>`, { full: true });
   const f = $('#lf', el), P = $('#lp', el), I = $('#li', el), T = $('#lt', el), N = $('#ln', el);
   bindPhotos($('#newCl', el), cs); bindLoc($('#newCl', el), cs);
+  const esAbierto = () => String(N.value || '').trim() === '';
   const upd = () => {
     const p = +P.value || 0;
-    if ($('#lmod', el).value === 'interes') { $('#cq', el).textContent = m2(p * (+I.value || 0) / 100); return; }
+    if (esAbierto()) { $('#lblCq', el).textContent = 'Interés por periodo'; $('#ciBox', el).hidden = true; $('#cq', el).textContent = m2(p * (+I.value || 0) / 100); return; }
+    $('#lblCq', el).textContent = 'Valor cuota'; $('#ciBox', el).hidden = false;
     const t = +T.value, n = +N.value;
     $('#cq', el).textContent = m2(n > 0 ? t / n : 0); $('#ci', el).textContent = m2(Math.max(0, t - p));
   };
-  P.addEventListener('input', () => { if (I.value !== '') T.value = (+P.value * (1 + +I.value / 100)).toFixed(2); upd(); });
-  I.addEventListener('input', () => { T.value = (+P.value * (1 + +I.value / 100)).toFixed(2); upd(); });
-  T.addEventListener('input', () => { if (+P.value > 0) I.value = (((+T.value) / +P.value - 1) * 100).toFixed(2); upd(); });
-  N.addEventListener('input', upd); upd();
-  $('#lmod', el).addEventListener('change', e => {
-    const ab = e.target.value === 'interes';
+  const setModo = () => {
+    const ab = esAbierto();
     $('#rowTotal', el).hidden = ab;
-    $('#rowN', el).hidden = ab;
     $('#lt', el).required = !ab;
-    $('#ln', el).required = !ab;
-    $('#lblInt', el).textContent = ab ? 'Interés % por periodo' : 'Interés %';
-    $('#lblCq', el).textContent = ab ? 'Interés por periodo' : 'Valor cuota';
-    $('#ciBox', el).style.display = ab ? 'none' : '';
-    $('#modHint', el).textContent = ab ? 'El cliente paga el interés cada periodo y el capital cuando pueda. No hay fecha de cierre.' : 'El crédito se divide en cuotas iguales hasta saldarlo.';
-    if (ab) { if (!id) $('#lfrec', el).value = 'Mensual'; }
-    else if (abierto0) { I.value = '20'; T.value = (+P.value * 1.2).toFixed(2); }
+    $('#lblInt', el).textContent = ab ? `Interés % ${$('#lfrec', el).value.toLowerCase()}` : 'Interés %';
+    if (!ab && (T.value === '' || T.value === String(+P.value || 0))) T.value = (+P.value * (1 + (+I.value || 0) / 100)).toFixed(2);
     upd();
-  });
+  };
+  P.addEventListener('input', () => { if (!esAbierto() && I.value !== '') T.value = (+P.value * (1 + +I.value / 100)).toFixed(2); upd(); });
+  I.addEventListener('input', () => { if (!esAbierto()) T.value = (+P.value * (1 + +I.value / 100)).toFixed(2); upd(); });
+  T.addEventListener('input', () => { if (+P.value > 0) I.value = (((+T.value) / +P.value - 1) * 100).toFixed(2); upd(); });
+  N.addEventListener('input', setModo);
+  $('#lfrec', el).addEventListener('change', setModo);
+  setModo();
   $('#cid', el).addEventListener('change', e => { $('#newCl', el).hidden = e.target.value !== '__new'; });
   f.addEventListener('submit', async e => {
     e.preventDefault();
@@ -695,7 +692,7 @@ function openLoanForm(id, presetClient) {
       const c = { id: uid(), nombre: g('nombre'), doc: g('doc'), tel: g('tel'), dir: g('dir'), ref: g('ref'), lat: cs.lat ?? null, lng: cs.lng ?? null, fotoFachada: cs.fotoFachada || null, fotoPersona: cs.fotoPersona || null };
       await save('clients', c); clientId = c.id;
     }
-    const abierto = fd.get('mod') === 'interes';
+    const abierto = esAbierto();
     const prestado = +fd.get('prestado');
     const tasa = abierto ? +fd.get('li') || 0 : null;
     const total = abierto ? prestado : +fd.get('total');
