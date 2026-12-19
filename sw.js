@@ -1,4 +1,4 @@
-const V = 'ce-v21';
+const V = 'ce-v22';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './config.js', './manifest.json',
   './vendor/leaflet.js', './vendor/leaflet.css',
   './vendor/fonts/oswald-latin.woff2', './vendor/fonts/oswald-latin-ext.woff2',
@@ -10,6 +10,15 @@ self.addEventListener('install', e => {
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V && k !== 'ce-tiles').map(k => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener('push', e => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data ? e.data.text() : '' }; }
+  e.waitUntil(self.registration.showNotification(d.title || 'GL Money', { body: d.body || '', icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', data: { url: d.url || './' } }));
+});
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(ws => ws.length ? ws[0].focus() : self.clients.openWindow((e.notification.data && e.notification.data.url) || './')));
 });
 self.addEventListener('fetch', e => {
   const r = e.request;

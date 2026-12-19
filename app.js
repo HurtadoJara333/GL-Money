@@ -895,6 +895,7 @@ function openSettings() {
   const el = sheet('Ajustes', `<form id="sf"><label class="field"><span>Nombre del negocio (aparece en recibos)</span><input name="negocio" value="${esc(S.set.negocio)}"></label><label class="field"><span>Teléfono para comprobantes</span><input name="tel" type="tel" value="${esc(S.set.tel)}"></label>
   <button class="btn pri blk" type="submit">${ico('check')} Guardar</button></form>
   <h3 class="sec"><span>Cuenta y nube</span></h3>${accountHTML()}
+  ${pushHTML()}
   <h3 class="sec"><span>Respaldo</span></h3><p class="hint">Exporta un respaldo de vez en cuando, además de la nube (incluye fotos).</p>
   <div class="btns"><button class="btn" data-k="exp">${ico('dl')} Exportar</button><label class="btn">${ico('share')} Importar<input type="file" accept="application/json" hidden data-k="imp"></label></div>
   <div class="btns" style="margin-top:10px"><button class="btn danger" data-k="wipe">${ico('trash')} Borrar todos los datos</button></div>`);
@@ -907,6 +908,7 @@ function openSettings() {
       if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch { return; } }
       const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; a.click();
     }
+    if (b.dataset.k === 'push') { try { await enablePush(); } catch (err) { toast('No se pudo activar: ' + err.message); } closeSheet(el); return; }
     if (b.dataset.k === 'syncnow') { closeSheet(el); syncNow(true); return; }
     if (b.dataset.k === 'login') { closeSheet(el); openAuth(); return; }
     if (b.dataset.k === 'logout') { if (await ask('Se cerrará la sesión en este teléfono. Los datos locales se conservan y tendrás que volver a entrar.', 'Cerrar sesión')) { signOut(); closeSheet(el); refreshAll(); openAuth(); toast('Sesión cerrada'); } return; }
@@ -1031,7 +1033,7 @@ async function syncNow(manual) {
     const remote = new Map();
     for (let from = 0; ; from += 1000) {
       const rows = await rest('gl_docs?select=store,id,updated_at,deleted&order=store,id', { headers: { Range: `${from}-${from + 999}`, 'Range-Unit': 'items' } }) || [];
-      rows.forEach(r => remote.set(r.store + '/' + r.id, { ms: Date.parse(r.updated_at), del: r.deleted }));
+      rows.forEach(r => { if (r.store === 'meta' || SYNC_STORES.includes(r.store)) remote.set(r.store + '/' + r.id, { ms: Date.parse(r.updated_at), del: r.deleted }); });
       if (rows.length < 1000) break;
     }
     // 2) lo local que no está en la nube se sube
@@ -1126,6 +1128,33 @@ function openAuth() {
   el.addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (!b) return; if (b.dataset.m === 'up') go('up'); });
 }
 
+/* ============ notificaciones push ============ */
+const VAPID = window.VAPID_PUBLIC_KEY || '';
+const pushOK = () => !!VAPID && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const b64u = s => { const r = atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(r, c => c.charCodeAt(0)); };
+async function pushId(ep) { const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ep))); return 'd' + [...h.slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join(''); }
+async function savePushSub(sub) {
+  const j = sub.toJSON();
+  await rest('gl_docs?on_conflict=user_id,store,id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify([{ store: 'push', id: await pushId(j.endpoint), data: { endpoint: j.endpoint, keys: j.keys, ua: navigator.userAgent, at: Date.now() }, deleted: false, updated_at: new Date().toISOString() }]) });
+}
+async function enablePush() {
+  if (!pushOK()) return toast(/iPhone|iPad/.test(navigator.userAgent) && !isStandalone() ? 'Abre GL Money desde el ícono de la pantalla de inicio' : 'Este teléfono no admite notificaciones');
+  if (!session()) return toast('Inicia sesión primero');
+  const perm = await Notification.requestPermission(); // en iPhone tiene que ir directo tras el toque
+  if (perm !== 'granted') return toast('Permiso denegado: actívalo en Ajustes del iPhone › Notificaciones › GL Money');
+  const reg = await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(VAPID) });
+  await savePushSub(sub); lsSet('gl_push', '1'); toast('Notificaciones activadas');
+}
+function pushHTML() {
+  const on = pushOK() && Notification.permission === 'granted' && !!lsGet('gl_push');
+  const hint = on ? 'Activadas en este teléfono: te llegarán avisos cuando la app tenga novedades.'
+    : pushOK() ? 'Actívalas para recibir avisos cuando la app tenga novedades.'
+    : 'En iPhone: abre GL Money desde el ícono de la pantalla de inicio (no desde Safari) para poder activarlas.';
+  return `<h3 class="sec"><span>Notificaciones</span></h3><p class="hint">${hint}</p>${pushOK() ? `<div class="btns"><button class="btn${on ? '' : ' pri'}" data-k="push">${on ? 'Volver a registrar' : 'Activar notificaciones'}</button></div>` : ''}`;
+}
+
 /* ============ arranque ============ */
 async function boot() {
   $$('[data-i]').forEach(e => { e.innerHTML = `<svg viewBox="0 0 24 24">${IC[e.dataset.i]}</svg>`; });
@@ -1144,5 +1173,7 @@ async function boot() {
   // reintento automático cada minuto si hay pendientes y vuelve la conexión
   setInterval(() => { if (navigator.onLine && Object.keys(S.sync.outbox).length) syncNow(); }, 60000);
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => { });
+  // mantiene al día la suscripción push de este teléfono
+  if (pushOK() && Notification.permission === 'granted' && session()) navigator.serviceWorker.ready.then(r => r.pushManager.getSubscription()).then(s => s && savePushSub(s)).catch(() => { });
 }
 boot();
